@@ -1,0 +1,48 @@
+Emberframe
+Copyright (C) 2026 Med Amine Belbachir (https://medamineweb.com)
+All rights reserved, except as granted by the license below.
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+more details. You should have received a copy of the GNU General Public
+License along with this program (see the LICENSE file). If not, see
+<https://www.gnu.org/licenses/>.
+
+
+ADDITIONAL TERMS (GNU GPL version 3, section 7)
+
+The following additional terms apply to Emberframe and to every work based
+on it. They are permitted by section 7 of the GNU GPL version 3 and must be
+kept with any copy or modified version.
+
+1. Author attribution (section 7(b)).
+   Every copy and every modified version must keep, intact, the copyright
+   notice above, this NOTICE file, and the author credit
+   "Emberframe by Med Amine Belbachir". A modified version that shows an
+   About box, a splash screen or a credits list must show in it the line
+   "Based on Emberframe by Med Amine Belbachir (https://medamineweb.com)".
+
+2. Modified versions must be marked (section 7(c)).
+   A modified version must be clearly marked as changed from the original,
+   and must not be presented as the original Emberframe or as a release made
+   or endorsed by the author.
+
+3. No rights to the name or logo (section 7(e)).
+   This license grants no rights to use the name "Emberframe", the
+   Emberframe logo or app icon, or any confusingly similar name or mark,
+   except as needed to state truthfully where the work comes from. See
+   TRADEMARKS.md. A modified version that is distributed must use a
+   different name and icon, while still giving the credit in term 1.
+
+
+THIRD-PARTY MATERIAL
+
+The tool icons in src/icons/phosphor.rs come from Phosphor Icons
+(https://phosphoricons.com), copyright (c) 2023 Phosphor Icons, used under
+the MIT License; see src/icons/PHOSPHOR-LICENSE.txt.

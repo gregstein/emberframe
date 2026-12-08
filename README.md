@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-ff6a2b" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-ff6a2b" alt="GPL-3.0 license"></a>
   <img src="https://img.shields.io/badge/Rust-1.91%2B-1b2042?logo=rust" alt="Rust 1.91 or later">
   <img src="https://img.shields.io/badge/UI-GPUI-7a5cff" alt="Built with GPUI">
   <img src="https://img.shields.io/badge/platform-Windows-2ed3b7" alt="Windows">
@@ -109,4 +109,10 @@ If Emberframe is useful or brings back good memories, a star helps other Firewor
 
 Emberframe is an independent project. It is not affiliated with, endorsed by or sponsored by Adobe Inc. Adobe and Fireworks are either registered trademarks or trademarks of Adobe in the United States and/or other countries, and are used here only to describe what this project resembles.
 
-Released under the [MIT License](LICENSE).
+Copyright © 2026 Med Amine Belbachir. Emberframe is free software under the [GNU General Public License v3.0 or later](LICENSE), with the additional terms in [NOTICE](NOTICE):
+
+- Anyone may use, study, share and change the code, but every copy and every modified version must stay under the GPL with its source available. Nobody can take the code private or relicense it as their own.
+- The author credit must stay: forks have to keep the copyright notice and show "Based on Emberframe by Med Amine Belbachir".
+- The name "Emberframe" and its logo are not covered by the license. A modified version must ship under its own name and icon; see [TRADEMARKS.md](TRADEMARKS.md).
+
+The Phosphor tool icons are MIT-licensed; see [src/icons/PHOSPHOR-LICENSE.txt](src/icons/PHOSPHOR-LICENSE.txt).

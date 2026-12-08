@@ -1538,7 +1538,19 @@ impl Workspace {
                 let _ = window.prompt(
                     PromptLevel::Info,
                     APP_NAME,
-                    Some(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+                    Some(concat!(
+                        "Version ",
+                        env!("CARGO_PKG_VERSION"),
+                        "
+
+Emberframe by Med Amine Belbachir
+https://medamineweb.com
+
+",
+                        "Free software under the GNU GPL v3 or later.
+",
+                        "The Emberframe name and logo are not covered by the license."
+                    )),
                     &["OK"],
                     cx,
                 );
