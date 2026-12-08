@@ -16,17 +16,21 @@ use gpui::{
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::bitmap::{Bitmap, Mask, MaskMode, FILL_TOLERANCE};
-use crate::canvas_view::{encoded_texture, handle_rects, make_texture, texture_key, Textures};
+use crate::bitmap::{Bitmap, Filter, Mask, MaskMode, FILL_TOLERANCE};
+use crate::canvas_view::{
+    encoded_texture, handle_rects, make_texture, pixmap_texture, raster_area, texture_key, PageRaster, Rasters, Textures,
+};
 use crate::autoshape::AutoKind;
 use crate::export::{export_web, measure_text};
+use crate::fonts;
 use crate::library::common_items;
-use crate::menus::{panel_shortcut, Cmd, Panel, ScreenMode, Tool, DOCK_GROUPS, ZOOM_LEVELS};
+use crate::menus::{panel_shortcut, Cmd, Panel, ParamAction, ScreenMode, Tool, DOCK_GROUPS, ZOOM_LEVELS};
 use crate::optimize::{comparison_settings, encode, encoded_palette, export_page, format_size, settings_label, ExportSettings, MAX_COLORS, MIN_COLORS};
 use crate::paths::PathOp;
 use crate::model::{
-    document_from_json, document_to_json, pull_points, subdivide, v2, Color, Document, Editor, Object, PixelStroke,
-    Rect, Shape, Stroke, Vec2, WebKind,
+    document_from_json, document_to_json, pull_points, subdivide, v2, Blend, Color, Dash, Document, Editor, Effect,
+    EffectKind, Gradient, GradientKind, Guide, Homography, Object, PixelStroke, Rect, Shape, Stroke, Vec2,
+    WebKind,
 };
 use crate::theme::{APP_NAME, FILE_EXTENSION};
 
@@ -50,6 +54,12 @@ const MAX_STATE_DELAY: u32 = 655_000;
 /// Dock groups that start open; the rest show only their tabs.
 const EXPANDED_GROUPS: usize = 5;
 const MAX_CANVAS_SIZE: u32 = 16000;
+/// Grid spacing, matching the canvas grid.
+pub const GRID_SIZE: f32 = 36.0;
+/// How close, in screen pixels, a dragged edge must come to snap.
+const SNAP_REACH: f32 = 6.0;
+/// How far outside the selection, in screen pixels, the Scale tool rotates.
+const ROTATE_REACH: f32 = 48.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ColorTarget {
@@ -57,6 +67,8 @@ pub enum ColorTarget {
     Stroke,
     Canvas,
     Matte,
+    GradientEnd,
+    Effect(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +82,11 @@ pub enum Combo {
     State,
     Align,
     PanelMenu(usize),
+    FillKind,
+    StrokeStyle,
+    Blend,
+    Font,
+    AddEffect,
 }
 
 /// How the document area shows the page.
@@ -154,6 +171,18 @@ pub enum FieldId {
     NewUrl,
     DialogW,
     DialogH,
+    GradientAngle,
+    Feather,
+    /// Effect index and setting: 0 distance, 1 angle, 2 blur, 3 opacity.
+    EffectParam(usize, u8),
+    Param(usize),
+}
+
+/// A settings dialog opened by a menu command, such as Gaussian Blur.
+#[derive(Clone, Copy, Debug)]
+pub struct ParamDialog {
+    pub action: ParamAction,
+    pub values: [f32; 3],
 }
 
 pub struct FieldEdit {
@@ -164,7 +193,19 @@ pub struct FieldEdit {
 }
 
 pub enum Drag {
-    Move { last: Vec2 },
+    /// Moves the selection by whole pixels from where the drag began, snapping its box.
+    Move { start: Vec2, origin: Rect, applied: Vec2 },
+    /// Turns the selection about its center, from the objects as they were.
+    Rotate { center: Vec2, start_angle: f32, originals: Vec<Object> },
+    /// Skew or Distort: one corner or side of the selection box moves.
+    Quad { handle: usize, start: Vec2, base: [Vec2; 4], originals: Vec<Object>, distort: bool },
+    /// Pulling out the curve handles of the pen point just placed.
+    PenHandle { index: usize },
+    /// One curve handle of a path vertex; `which` is 0 for in, 1 for out.
+    Handle { id: u64, index: usize, which: usize, mirror: bool },
+    Guide { index: usize },
+    /// Moves the selected pixels of a bitmap.
+    MovePixels { id: u64, start: Vec2, before: Arc<Bitmap>, mask: Arc<Mask>, offset: (i64, i64) },
     Resize { handle: usize, origin: Rect },
     Marquee { start: Vec2, current: Vec2 },
     Create { start: Vec2, current: Vec2 },
@@ -260,6 +301,21 @@ pub struct Workspace {
     /// Set by overlays during a click so the root handler keeps them open.
     pub keep_overlays: bool,
     pub last_title: String,
+    pub rasters: Rasters,
+    pub page_raster: PageRaster,
+    pub show_guides: bool,
+    pub lock_guides: bool,
+    pub snap_guides: bool,
+    pub snap_grid: bool,
+    pub smart_guides: bool,
+    pub smart_lines: Vec<(Vec2, Vec2)>,
+    pub pen_handles: Vec<[Vec2; 2]>,
+    pub last_filter: Option<Filter>,
+    pub param_dialog: Option<ParamDialog>,
+    /// The effect of the first selected object whose settings are open.
+    pub effect_popup: Option<usize>,
+    pub effect_anchor: Point<Pixels>,
+    new_size: (u32, u32),
 }
 
 /// Maps document coordinates to window coordinates for a given view.
@@ -345,11 +401,100 @@ fn scale_object(original: &Object, origin: Rect, target: Rect) -> Object {
         w: b.w * sx,
         h: b.h * sy,
     });
-    if let Shape::Text { content, size } = &mut object.shape {
+    if let Shape::Text { size, .. } = &mut object.shape {
         *size = (*size * sy).max(1.0);
-        (object.bounds.w, object.bounds.h) = measure_text(content, *size);
     }
+    remeasure(&mut object);
     object
+}
+
+/// Fits a text object's box to its content and style.
+pub fn remeasure(object: &mut Object) {
+    if let Shape::Text { content, size } = &object.shape {
+        (object.bounds.w, object.bounds.h) = fonts::measure(content, *size, &object.look.text);
+    }
+}
+
+/// The corner index of each handle, clockwise from top-left, or the two corners of a side.
+fn quad_corners(handle: usize) -> (usize, Option<usize>) {
+    match handle {
+        0 => (0, None),
+        2 => (1, None),
+        4 => (2, None),
+        6 => (3, None),
+        1 => (0, Some(1)),
+        3 => (1, Some(2)),
+        5 => (2, Some(3)),
+        _ => (3, Some(0)),
+    }
+}
+
+/// Moves the box corners for a Skew or Distort drag of `handle` by `delta`.
+fn moved_quad(base: [Vec2; 4], handle: usize, delta: Vec2, distort: bool) -> [Vec2; 4] {
+    let mut quad = base;
+    let shift = |p: &mut Vec2, d: Vec2| {
+        p.x += d.x;
+        p.y += d.y;
+    };
+    match (quad_corners(handle), distort) {
+        ((corner, None), true) => shift(&mut quad[corner], delta),
+        ((a, Some(b)), true) => {
+            shift(&mut quad[a], delta);
+            shift(&mut quad[b], delta);
+        }
+        ((a, Some(b)), false) => {
+            // A side slides along itself, shearing the box.
+            let horizontal = matches!(handle, 1 | 5);
+            let d = if horizontal { v2(delta.x, 0.0) } else { v2(0.0, delta.y) };
+            shift(&mut quad[a], d);
+            shift(&mut quad[b], d);
+        }
+        ((corner, None), false) => {
+            // A corner and its partner on the same edge spread apart or together.
+            let horizontal = delta.x.abs() >= delta.y.abs();
+            let partner = match (corner, horizontal) {
+                (0, true) => 1,
+                (1, true) => 0,
+                (2, true) => 3,
+                (3, true) => 2,
+                (0, false) => 3,
+                (3, false) => 0,
+                (1, false) => 2,
+                _ => 1,
+            };
+            let d = if horizontal { v2(delta.x, 0.0) } else { v2(0.0, delta.y) };
+            shift(&mut quad[corner], d);
+            shift(&mut quad[partner], v2(-d.x, -d.y));
+        }
+    }
+    quad
+}
+
+fn rect_corners(r: Rect) -> [Vec2; 4] {
+    [v2(r.x, r.y), v2(r.right(), r.y), v2(r.right(), r.bottom()), v2(r.x, r.bottom())]
+}
+
+/// A place an edge can snap to, with the box it belongs to for the smart guide line.
+type SnapTarget = (f32, Option<Rect>);
+
+/// The smallest move, within `reach`, that brings one of `values` onto a target or grid line.
+fn snap_axis(values: &[f32], targets: &[SnapTarget], grid: bool, reach: f32) -> Option<(f32, f32, Option<Rect>)> {
+    let mut best: Option<(f32, f32, Option<Rect>)> = None;
+    let mut consider = |d: f32, at: f32, rect: Option<Rect>| {
+        if d.abs() <= reach && best.is_none_or(|(b, ..)| d.abs() < b.abs()) {
+            best = Some((d, at, rect));
+        }
+    };
+    for v in values {
+        for (t, rect) in targets {
+            consider(t - v, *t, *rect);
+        }
+        if grid {
+            let t = (v / GRID_SIZE).round() * GRID_SIZE;
+            consider(t - v, t, None);
+        }
+    }
+    best
 }
 
 fn selection_mode(modifiers: gpui::Modifiers) -> MaskMode {
@@ -452,6 +597,20 @@ impl Workspace {
             status: String::new(),
             keep_overlays: false,
             last_title: String::new(),
+            rasters: Rasters::new(),
+            page_raster: None,
+            show_guides: true,
+            lock_guides: false,
+            snap_guides: true,
+            snap_grid: false,
+            smart_guides: true,
+            smart_lines: Vec::new(),
+            pen_handles: Vec::new(),
+            last_filter: None,
+            param_dialog: None,
+            effect_popup: None,
+            effect_anchor: point(px(0.), px(0.)),
+            new_size: (DEFAULT_WIDTH, DEFAULT_HEIGHT),
         }
     }
 
@@ -520,6 +679,66 @@ impl Workspace {
             cx.drop_image(image, Some(window));
         }
         for image in self.stale_previews.drain(..) {
+            cx.drop_image(image, Some(window));
+        }
+        self.sync_rasters(window, cx);
+    }
+
+    /// Renders the objects plain paths cannot show (gradients, effects, blending) into
+    /// images for the current view, reusing those whose object and view are unchanged.
+    fn sync_rasters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use std::hash::{Hash, Hasher};
+        let view = self.canvas_bounds.get();
+        let map = self.view_map();
+        let page = self.ed.doc.page();
+        let view_key = |origin: (i32, i32), size: (u32, u32)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (origin, size, map.zoom.to_bits()).hash(&mut h);
+            h.finish()
+        };
+        let mut stale = Vec::new();
+        let mut rasters = Rasters::new();
+        let mut page_raster = None;
+        let live = self.view_mode == ViewMode::Original;
+        let visible = || page.layers.iter().filter(|l| l.visible).flat_map(|l| &l.objects).filter(|o| o.visible);
+        if live && visible().any(Object::uses_blend) {
+            if let Some((origin, size, covered)) = raster_area(page.rect(), map, view) {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for object in visible() {
+                    object.fingerprint().hash(&mut h);
+                }
+                page.canvas.map(|c| c.hex()).hash(&mut h);
+                let key = h.finish() ^ view_key(origin, size);
+                page_raster = match self.page_raster.take() {
+                    Some(entry) if entry.0 == key => Some(entry),
+                    old => {
+                        stale.extend(old.map(|entry| entry.2));
+                        crate::render::render_area(page, origin, size, map.zoom).map(|pixmap| (key, covered, pixmap_texture(&pixmap)))
+                    }
+                };
+            }
+        } else if live {
+            for object in visible().filter(|o| o.needs_raster()) {
+                let Some((origin, size, covered)) = raster_area(crate::render::extent(object), map, view) else { continue };
+                let key = object.fingerprint() ^ view_key(origin, size);
+                let entry = match self.rasters.remove(&object.id) {
+                    Some(entry) if entry.0 == key => Some(entry),
+                    old => {
+                        stale.extend(old.map(|entry| entry.2));
+                        crate::render::render_object(object, origin, size, map.zoom).map(|pixmap| (key, covered, pixmap_texture(&pixmap)))
+                    }
+                };
+                if let Some(entry) = entry {
+                    rasters.insert(object.id, entry);
+                }
+            }
+        }
+        stale.extend(std::mem::replace(&mut self.rasters, rasters).into_values().map(|entry| entry.2));
+        if page_raster.is_none() {
+            stale.extend(self.page_raster.take().map(|entry| entry.2));
+        }
+        self.page_raster = page_raster;
+        for image in stale {
             cx.drop_image(image, Some(window));
         }
     }
@@ -607,6 +826,23 @@ impl Workspace {
             Cmd::HidePanels => self.panels_off,
             Cmd::Rulers => self.show_rulers,
             Cmd::Grid => self.show_grid,
+            Cmd::ShowGuides => self.show_guides,
+            Cmd::LockGuides => self.lock_guides,
+            Cmd::SnapGuides => self.snap_guides,
+            Cmd::SnapGrid => self.snap_grid,
+            Cmd::SmartGuides => self.smart_guides,
+            Cmd::TextBold | Cmd::TextItalic | Cmd::TextUnderline | Cmd::TextAlign(_) => {
+                let Some(style) = self.ed.selected().into_iter().find(|o| o.is_text()).map(|o| o.look.text.clone()) else {
+                    return false;
+                };
+                match cmd {
+                    Cmd::TextBold => style.bold,
+                    Cmd::TextItalic => style.italic,
+                    Cmd::TextUnderline => style.underline,
+                    Cmd::TextAlign(align) => style.align == align,
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
@@ -1020,13 +1256,31 @@ impl Workspace {
             Cmd::Paste => self.ed.has_clipboard(),
             Cmd::Cut | Cmd::Copy | Cmd::Clear | Cmd::Duplicate | Cmd::Deselect | Cmd::Arrange(_) | Cmd::Align(_)
             | Cmd::FlipH | Cmd::FlipV => has_selection,
-            Cmd::Filter(_) => self.ed.has_selected_bitmap(),
+            Cmd::Filter(_) => has_selection,
             Cmd::ConvertToSymbol => has_selection,
             Cmd::BreakApart | Cmd::Ungroup => self.ed.selected().iter().any(|o| o.is_instance()),
             Cmd::Group => self.ed.selection.len() >= 2,
             Cmd::Rotate { .. } => has_selection,
             Cmd::FirstState | Cmd::PreviousState | Cmd::NextState | Cmd::LastState => self.ed.doc.page().states.len() > 1,
             Cmd::PathOp(op) => self.ed.selection.len() >= if op.needs_two() { 2 } else { 1 },
+            Cmd::Revert => self.path.is_some(),
+            Cmd::PasteAsMask | Cmd::PasteInside | Cmd::PasteAttributes => has_selection && self.ed.has_clipboard(),
+            Cmd::Clone | Cmd::FitSelection | Cmd::LockSelection | Cmd::FlattenSelection | Cmd::SnapToPixel
+            | Cmd::Rotate180 | Cmd::SelectSimilar => has_selection,
+            Cmd::GroupAsMask | Cmd::DistributeToStates | Cmd::DistributeToLayers => self.ed.selection.len() >= 2,
+            Cmd::RemoveMask => self.ed.selected().iter().any(|o| o.look.masked),
+            Cmd::TextBold | Cmd::TextItalic | Cmd::TextUnderline | Cmd::TextAlign(_) | Cmd::TextToPaths => {
+                self.ed.selected().iter().any(|o| o.is_text())
+            }
+            Cmd::PathToMarquee => self.ed.selected().iter().any(|o| o.takes_color() && !o.is_text()),
+            Cmd::RepeatFilter => self.last_filter.is_some() && has_selection,
+            Cmd::Param(action) => match action {
+                ParamAction::Feather | ParamAction::Expand | ParamAction::Contract | ParamAction::Border | ParamAction::Smooth => {
+                    self.active_pixels().is_some()
+                }
+                ParamAction::NewDocument => true,
+                _ => has_selection,
+            },
             _ => true,
         }
     }
@@ -1042,7 +1296,8 @@ impl Workspace {
         }
         let pixels = self.active_pixels().map(|s| (s.object, s.mask.clone()));
         match cmd {
-            Cmd::New | Cmd::Open | Cmd::Exit => self.confirm_discard(cmd, window, cx),
+            Cmd::New => self.open_param_dialog(ParamAction::NewDocument),
+            Cmd::Open | Cmd::Exit | Cmd::Revert => self.confirm_discard(cmd, window, cx),
             Cmd::Save => self.save(false, window, cx),
             Cmd::SaveAs => self.save(true, window, cx),
             Cmd::Import => self.pick_file(window, cx, |this, path| this.import_file(&path)),
@@ -1107,10 +1362,7 @@ impl Workspace {
                 self.ed.for_selected(|o| o.flip(matches!(cmd, Cmd::FlipH)));
                 self.ed.commit("Flip");
             }
-            Cmd::Filter(filter) => {
-                self.ed.apply_filter(filter, pixels.as_ref().map(|(id, mask)| (*id, mask.as_ref())));
-                self.ed.commit(filter.label());
-            }
+            Cmd::Filter(filter) => self.apply_any_filter(filter, pixels),
             Cmd::ShowWeb(visible) => {
                 self.ed.set_web_visible(visible);
                 self.ed.commit(if visible { "Show Slices" } else { "Hide Slices" });
@@ -1170,7 +1422,118 @@ impl Workspace {
                 self.go_to_state(target);
             }
             Cmd::PlayStates => self.toggle_play(cx),
-            Cmd::Close => self.confirm_discard(Cmd::New, window, cx),
+            Cmd::Close => {
+                self.new_size = (DEFAULT_WIDTH, DEFAULT_HEIGHT);
+                self.confirm_discard(Cmd::New, window, cx);
+            }
+            Cmd::Print => self.print(),
+            Cmd::ImagePreview => {
+                self.set_view_mode(ViewMode::Preview);
+                if !self.panel_open(Panel::Optimize) {
+                    self.toggle_panel(Panel::Optimize);
+                }
+            }
+            Cmd::InsertWeb(kind) => {
+                if self.ed.insert_web(kind) {
+                    self.ed.commit(if kind == WebKind::Hotspot { "Insert Hotspot" } else { "Insert Slice" });
+                }
+            }
+            Cmd::InsertBitmap => {
+                if self.ed.insert_empty_bitmap() {
+                    self.ed.commit("Insert Bitmap");
+                }
+            }
+            Cmd::InsertState => {
+                self.ed.selection.clear();
+                self.ed.doc.page_mut().add_state();
+                self.ed.commit("New State");
+            }
+            Cmd::PasteAsMask => self.commit_if(|ed| ed.paste_as_mask(), "Paste as Mask"),
+            Cmd::PasteInside => self.commit_if(|ed| ed.paste_inside(), "Paste Inside"),
+            Cmd::PasteAttributes => self.commit_if(|ed| ed.paste_attributes(), "Paste Attributes"),
+            Cmd::GroupAsMask => self.commit_if(|ed| ed.group_as_mask(), "Group as Mask"),
+            Cmd::RemoveMask => self.commit_if(|ed| ed.remove_masks() > 0, "Delete Mask"),
+            Cmd::FlattenSelection => self.commit_if(|ed| ed.flatten_selection(), "Flatten Selection"),
+            Cmd::MergeDown => self.commit_if(|ed| ed.merge_down(), "Merge Down"),
+            Cmd::FlattenLayers => self.commit_if(|ed| ed.flatten_layers(), "Flatten Layers"),
+            Cmd::Clone => {
+                self.ed.duplicate(0.0);
+                self.ed.commit("Clone");
+            }
+            Cmd::FitSelection => self.fit_selection(),
+            Cmd::ShowGuides => self.show_guides = !self.show_guides,
+            Cmd::LockGuides => self.lock_guides = !self.lock_guides,
+            Cmd::SnapGuides => self.snap_guides = !self.snap_guides,
+            Cmd::SnapGrid => self.snap_grid = !self.snap_grid,
+            Cmd::SmartGuides => self.smart_guides = !self.smart_guides,
+            Cmd::ClearGuides => {
+                self.ed.doc.page_mut().guides.clear();
+                self.ed.commit("Clear Guides");
+            }
+            Cmd::SelectSimilar => self.ed.select_similar(),
+            Cmd::SelectInverse => {
+                if self.active_pixels().is_some() {
+                    self.edit_mask(Mask::invert);
+                } else {
+                    self.ed.select_inverse();
+                }
+            }
+            Cmd::TrimCanvas => {
+                if self.ed.trim_canvas() {
+                    self.ed.commit("Trim Canvas");
+                } else {
+                    self.status = "There is no artwork to trim the canvas to".into();
+                }
+            }
+            Cmd::LockSelection => {
+                if self.ed.lock_selected() > 0 {
+                    self.ed.commit("Lock Selection");
+                }
+            }
+            Cmd::UnlockAll => {
+                if self.ed.unlock_all() > 0 {
+                    self.ed.commit("Unlock All");
+                }
+            }
+            Cmd::PathToMarquee => self.path_to_marquee(),
+            Cmd::SnapToPixel => {
+                self.ed.snap_to_pixel();
+                self.ed.commit("Snap To Pixel");
+            }
+            Cmd::Rotate180 => {
+                let skipped = self.ed.rotate_selected(true);
+                self.ed.rotate_selected(true);
+                self.ed.commit("Rotate 180");
+                if skipped > 0 {
+                    self.status = format!("{skipped} text or symbol object(s) could not be rotated");
+                }
+            }
+            Cmd::UseTool(tool) => self.set_tool(tool),
+            Cmd::TextBold => self.edit_text_style("Bold", |t| t.bold = !t.bold),
+            Cmd::TextItalic => self.edit_text_style("Italic", |t| t.italic = !t.italic),
+            Cmd::TextUnderline => self.edit_text_style("Underline", |t| t.underline = !t.underline),
+            Cmd::TextAlign(align) => self.edit_text_style("Align Text", move |t| t.align = align),
+            Cmd::TextToPaths => {
+                if self.ed.text_to_paths() > 0 {
+                    self.ed.commit("Convert to Paths");
+                }
+            }
+            Cmd::RepeatFilter => {
+                if let Some(filter) = self.last_filter {
+                    self.apply_any_filter(filter, pixels);
+                }
+            }
+            Cmd::Param(action) => self.open_param_dialog(action),
+            Cmd::DistributeToStates => {
+                if self.ed.distribute_to_states() > 0 {
+                    self.ed.commit("Distribute to States");
+                }
+            }
+            Cmd::DistributeToLayers => {
+                if self.ed.distribute_to_layers() > 0 {
+                    self.ed.commit("Distribute to Layers");
+                }
+            }
             Cmd::About => {
                 let _ = window.prompt(
                     PromptLevel::Info,
@@ -1182,6 +1545,157 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    fn commit_if(&mut self, action: impl FnOnce(&mut Editor) -> bool, label: &str) {
+        if action(&mut self.ed) {
+            self.ed.commit(label);
+        } else {
+            self.ed.rollback();
+            self.status = format!("{label} does not apply to this selection");
+        }
+    }
+
+    /// Runs a filter: on the selected pixels or bitmaps it changes them, and on vector
+    /// objects it adds a live effect that can be edited later.
+    fn apply_any_filter(&mut self, filter: Filter, pixels: Option<(u64, Arc<Mask>)>) {
+        self.last_filter = Some(filter);
+        self.ed.apply_filter(filter, pixels.as_ref().map(|(id, mask)| (*id, mask.as_ref())));
+        if pixels.is_none() {
+            self.ed.for_selected(|o| {
+                if !o.is_image() && !o.is_web() {
+                    o.look.effects.push(Effect::new(EffectKind::Adjust(filter)));
+                }
+            });
+        }
+        self.ed.commit(filter.label());
+    }
+
+    fn edit_text_style(&mut self, label: &str, change: impl Fn(&mut crate::model::TextStyle)) {
+        self.ed.for_selected(|o| {
+            if o.is_text() {
+                change(&mut o.look.text);
+                remeasure(o);
+            }
+        });
+        self.ed.commit(label);
+    }
+
+    /// Changes the pixel selection; an emptied selection is dropped.
+    fn edit_mask(&mut self, change: impl FnOnce(&mut Mask)) {
+        let Some(selection) = self.active_pixels() else { return };
+        let object = selection.object;
+        let mut mask = (*selection.mask).clone();
+        change(&mut mask);
+        self.pixel_sel = (!mask.is_empty()).then(|| PixelSelection { object, edges: Arc::new(mask.edges()), mask: Arc::new(mask) });
+    }
+
+    pub fn open_param_dialog(&mut self, action: ParamAction) {
+        let mut values = [0.0; 3];
+        for (slot, spec) in action.params().iter().enumerate().take(3) {
+            values[slot] = spec.2;
+        }
+        if action == ParamAction::NewDocument {
+            values = [self.new_size.0 as f32, self.new_size.1 as f32, 0.0];
+        }
+        if action == ParamAction::Feather {
+            values[0] = self.active_pixels().map_or(values[0], |s| s.mask.feather.max(1.0));
+        }
+        self.param_dialog = Some(ParamDialog { action, values });
+    }
+
+    /// Runs the command of the open settings dialog and closes it.
+    pub fn apply_param_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_field();
+        let Some(dialog) = self.param_dialog.take() else { return };
+        let v = dialog.values;
+        let pixels = self.active_pixels().map(|s| (s.object, s.mask.clone()));
+        if let Some(filter) = dialog.action.filter(v) {
+            self.apply_any_filter(filter, pixels);
+            return;
+        }
+        match dialog.action {
+            ParamAction::Feather => self.edit_mask(|m| m.feather = v[0].max(0.0)),
+            ParamAction::Expand => self.edit_mask(|m| m.grow(v[0].round() as i32)),
+            ParamAction::Contract => self.edit_mask(|m| m.grow(-(v[0].round() as i32))),
+            ParamAction::Border => self.edit_mask(|m| m.border(v[0].round().max(1.0) as u32)),
+            ParamAction::Smooth => self.edit_mask(|m| m.smooth(v[0].round().max(1.0) as u32)),
+            ParamAction::NumericTransform => {
+                let Some(bounds) = self.ed.selection_bounds() else { return };
+                let center = bounds.center();
+                let h = Homography::scale(v[0] / 100.0, v[1] / 100.0, center).then(&Homography::rotation(v[2], center));
+                let skipped = self.ed.transform_selected(&h);
+                self.ed.commit("Numeric Transform");
+                if skipped > 0 {
+                    self.status = format!("{skipped} text or symbol object(s) could not be transformed");
+                }
+            }
+            ParamAction::NewDocument => {
+                self.new_size = ((v[0].round() as u32).clamp(1, MAX_CANVAS_SIZE), (v[1].round() as u32).clamp(1, MAX_CANVAS_SIZE));
+                self.confirm_discard(Cmd::New, window, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Prints the page through the system's picture printing dialog.
+    fn print(&mut self) {
+        let path = std::env::temp_dir().join(format!("{}-print.png", APP_NAME.to_lowercase()));
+        if let Err(error) = crate::export::export_image(self.ed.doc.page(), &path) {
+            self.status = format!("Print failed: {error:#}");
+            return;
+        }
+        let target = path.clone();
+        std::thread::spawn(move || {
+            let quoted = target.display().to_string().replace('\'', "''");
+            let shown = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command"])
+                .arg(format!("Start-Process -FilePath '{quoted}' -Verb Print"))
+                .status()
+                .is_ok_and(|s| s.success());
+            if !shown {
+                let _ = std::process::Command::new("mspaint").arg("/p").arg(&target).status();
+            }
+        });
+        self.status = "Sent the page to the printer dialog".into();
+    }
+
+    /// Turns the selected paths into a pixel selection on the bitmap below them.
+    fn path_to_marquee(&mut self) {
+        let paths: Vec<Object> =
+            self.ed.selected().into_iter().filter(|o| o.takes_color() && !o.is_text()).cloned().collect();
+        let Some(area) = paths.iter().map(|o| o.bounds).reduce(Rect::union) else { return };
+        let target = self.ed.doc.page().objects().filter(|o| o.is_image() && o.bounds.intersects(area)).last().map(|o| o.id);
+        let Some(target) = target else {
+            self.status = "Convert Path to Marquee needs a bitmap under the path".into();
+            return;
+        };
+        let Some(image) = self.ed.object(target) else { return };
+        let Some((w, h)) = image.bitmap().map(|b| (b.width(), b.height())) else { return };
+        let mut mask = Mask::empty(w, h);
+        for path in &paths {
+            let pixels: Vec<Vec2> = path.outline().iter().filter_map(|p| image.doc_to_pixel(*p)).collect();
+            if pixels.len() >= 3 {
+                mask.combine(&Mask::polygon(w, h, &pixels), MaskMode::Add);
+            }
+        }
+        self.ed.selection = paths.iter().map(|o| o.id).collect();
+        self.ed.delete_selected();
+        self.ed.commit("Convert Path to Marquee");
+        self.set_pixel_selection(target, Some(mask), MaskMode::Replace);
+    }
+
+    fn fit_selection(&mut self) {
+        let Some(area) = self.ed.selection_bounds() else { return };
+        let bounds = self.canvas_bounds.get();
+        let page = self.ed.doc.page();
+        let margin = 48.0;
+        let fit_w = (f32::from(bounds.size.width) - margin) / area.w.max(1.0);
+        let fit_h = (f32::from(bounds.size.height) - margin) / area.h.max(1.0);
+        self.zoom = fit_w.min(fit_h).clamp(MIN_ZOOM, MAX_ZOOM);
+        let c = area.center();
+        self.pan = v2(-(c.x - page.width as f32 / 2.0) * self.zoom, -(c.y - page.height as f32 / 2.0) * self.zoom);
     }
 
     fn confirm_discard(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
@@ -1207,9 +1721,16 @@ impl Workspace {
     fn perform_destructive(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             Cmd::New => {
-                self.load_document(Document::new(DEFAULT_WIDTH, DEFAULT_HEIGHT), None);
+                self.load_document(Document::new(self.new_size.0, self.new_size.1), None);
                 self.status.clear();
                 cx.notify();
+            }
+            Cmd::Revert => {
+                if let Some(path) = self.path.clone() {
+                    self.open_file(path);
+                    self.status = "Reverted to the saved document".into();
+                    cx.notify();
+                }
             }
             Cmd::Open => self.pick_file(window, cx, |this, path| this.open_file(path)),
             Cmd::Exit => cx.quit(),
@@ -1227,6 +1748,8 @@ impl Workspace {
         self.pan = Vec2::default();
         self.zoom = 1.0;
         self.pen.clear();
+        self.pen_handles.clear();
+        self.rasters.clear();
         self.text_edit = None;
         self.drag = None;
         self.playing = false;
@@ -1452,10 +1975,16 @@ impl Workspace {
                 return;
             }
         }
+        if self.guide_down(ev, p, tool) {
+            cx.notify();
+            return;
+        }
         match tool {
             Tool::Pointer => self.pointer_down(ev, p),
             Tool::Scale => self.scale_down(ev, p),
-            Tool::Subselect => self.subselect_down(p),
+            Tool::Skew | Tool::Distort => self.quad_down(ev, p, tool == Tool::Distort),
+            Tool::Subselect => self.subselect_down(ev, p),
+            Tool::Marquee | Tool::Lasso if self.pixels_down(ev, p) => {}
             Tool::Marquee | Tool::Lasso => match self.pixel_target(p) {
                 Some(target) => {
                     self.drag = Some(Drag::PixelArea { target, points: vec![p], mode: selection_mode(ev.modifiers) });
@@ -1470,7 +1999,7 @@ impl Workspace {
             Tool::Stamp => self.stamp_down(ev, p),
             Tool::Freeform => self.freeform_down(p),
             Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Knife | Tool::Hotspot | Tool::Slice => {
-                let start = snap(p);
+                let start = self.snap_point(snap(p));
                 self.drag = Some(Drag::Create { start, current: start });
             }
             Tool::Pen => self.pen_click(p, ev.click_count),
@@ -1503,6 +2032,125 @@ impl Workspace {
         3.0 / self.zoom
     }
 
+    /// Starts a guide from a ruler, or picks up a guide under the pointer.
+    fn guide_down(&mut self, ev: &MouseDownEvent, p: Vec2, tool: Tool) -> bool {
+        let bounds = self.canvas_bounds.get();
+        let lx = f32::from(ev.position.x - bounds.origin.x);
+        let ly = f32::from(ev.position.y - bounds.origin.y);
+        let ruler = crate::theme::RULER_SIZE;
+        if self.show_rulers && (lx < ruler || ly < ruler) {
+            if lx < ruler && ly < ruler {
+                return true;
+            }
+            let vertical = lx < ruler;
+            let guides = &mut self.ed.doc.page_mut().guides;
+            guides.push(Guide { vertical, at: if vertical { p.x.round() } else { p.y.round() } });
+            self.show_guides = true;
+            self.drag = Some(Drag::Guide { index: guides.len() - 1 });
+            return true;
+        }
+        if tool != Tool::Pointer || !self.show_guides || self.lock_guides {
+            return false;
+        }
+        let reach = 3.0 / self.zoom;
+        let found = self
+            .ed
+            .doc
+            .page()
+            .guides
+            .iter()
+            .position(|g| (if g.vertical { p.x } else { p.y } - g.at).abs() <= reach);
+        match found {
+            Some(index) => {
+                self.drag = Some(Drag::Guide { index });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Starts moving the selected pixels when the press is inside the pixel selection.
+    fn pixels_down(&mut self, ev: &MouseDownEvent, p: Vec2) -> bool {
+        if ev.modifiers.shift || ev.modifiers.alt {
+            return false;
+        }
+        let Some(selection) = self.active_pixels() else { return false };
+        let (id, mask) = (selection.object, selection.mask.clone());
+        let Some(object) = self.ed.object(id) else { return false };
+        let Some(px) = object.doc_to_pixel(p) else { return false };
+        if px.x < 0.0 || px.y < 0.0 || !mask.is_set(px.x as u32, px.y as u32) {
+            return false;
+        }
+        let Some(before) = object.bitmap().cloned() else { return false };
+        self.drag = Some(Drag::MovePixels { id, start: p, before: Arc::new(before), mask, offset: (0, 0) });
+        true
+    }
+
+    fn quad_down(&mut self, ev: &MouseDownEvent, p: Vec2, distort: bool) {
+        if let Some(origin) = self.ed.selection_bounds() {
+            let map = self.view_map();
+            if let Some(handle) = handle_rects(origin, map).iter().position(|r| r.contains(&ev.position)) {
+                let originals = self.ed.selected().into_iter().cloned().collect();
+                self.drag = Some(Drag::Quad { handle, start: p, base: rect_corners(origin), originals, distort });
+                return;
+            }
+        }
+        self.pointer_down(ev, p);
+    }
+
+    /// Places of other objects, the page and guides that a moving box can snap to.
+    fn snap_targets(&self) -> (Vec<SnapTarget>, Vec<SnapTarget>) {
+        let page = self.ed.doc.page();
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        if self.snap_guides && self.show_guides {
+            for guide in &page.guides {
+                if guide.vertical { xs.push((guide.at, None)) } else { ys.push((guide.at, None)) }
+            }
+        }
+        if self.smart_guides {
+            let page_rect = page.rect();
+            let boxes = page
+                .objects()
+                .filter(|o| o.visible && !o.is_web() && !self.ed.is_selected(o.id))
+                .map(|o| o.bounds)
+                .chain(std::iter::once(page_rect));
+            for b in boxes {
+                let c = b.center();
+                xs.extend([b.x, c.x, b.right()].map(|x| (x, Some(b))));
+                ys.extend([b.y, c.y, b.bottom()].map(|y| (y, Some(b))));
+            }
+        }
+        (xs, ys)
+    }
+
+    /// How far to shift `r` so an edge or center lands on a snap target, and records
+    /// the smart guide lines to show.
+    fn snap_rect(&mut self, r: Rect) -> Vec2 {
+        self.smart_lines.clear();
+        let reach = SNAP_REACH / self.zoom;
+        let (xs, ys) = self.snap_targets();
+        let mut shift = Vec2::default();
+        let c = r.center();
+        if let Some((dx, at, target)) = snap_axis(&[r.x, c.x, r.right()], &xs, self.snap_grid, reach) {
+            shift.x = dx;
+            if let Some(t) = target {
+                self.smart_lines.push((v2(at, t.y.min(r.y)), v2(at, t.bottom().max(r.bottom()))));
+            }
+        }
+        if let Some((dy, at, target)) = snap_axis(&[r.y, c.y, r.bottom()], &ys, self.snap_grid, reach) {
+            shift.y = dy;
+            if let Some(t) = target {
+                self.smart_lines.push((v2(t.x.min(r.x), at), v2(t.right().max(r.right()), at)));
+            }
+        }
+        shift
+    }
+
+    fn snap_point(&mut self, p: Vec2) -> Vec2 {
+        let shift = self.snap_rect(Rect { x: p.x, y: p.y, w: 0.0, h: 0.0 });
+        v2(p.x + shift.x, p.y + shift.y)
+    }
+
     fn pointer_down(&mut self, ev: &MouseDownEvent, p: Vec2) {
         if let Some(bounds) = self.ed.selection_bounds() {
             if self.ed.selection.len() == 1 {
@@ -1525,7 +2173,8 @@ impl Workspace {
                 } else if !self.ed.is_selected(id) {
                     self.ed.selection = vec![id];
                 }
-                self.drag = Some(Drag::Move { last: p });
+                let origin = self.ed.selection_bounds().unwrap_or_default();
+                self.drag = Some(Drag::Move { start: p, origin, applied: Vec2::default() });
             }
             None => {
                 if !ev.modifiers.shift {
@@ -1542,6 +2191,17 @@ impl Workspace {
             if let Some(handle) = handle_rects(origin, map).iter().position(|r| r.contains(&ev.position)) {
                 let originals = self.ed.selected().into_iter().cloned().collect();
                 self.drag = Some(Drag::Scale { handle, origin, originals });
+                return;
+            }
+            // Just outside the box, the Scale tool turns the selection.
+            let reach = ROTATE_REACH / self.zoom;
+            let near = p.x >= origin.x - reach && p.x <= origin.right() + reach && p.y >= origin.y - reach && p.y <= origin.bottom() + reach;
+            let inside = p.x >= origin.x && p.x <= origin.right() && p.y >= origin.y && p.y <= origin.bottom();
+            if near && !inside {
+                let center = origin.center();
+                let originals = self.ed.selected().into_iter().cloned().collect();
+                let start_angle = (p.y - center.y).atan2(p.x - center.x).to_degrees();
+                self.drag = Some(Drag::Rotate { center, start_angle, originals });
                 return;
             }
         }
@@ -1632,23 +2292,49 @@ impl Workspace {
         if !object.to_path() {
             return;
         }
+        object.bake_curves();
         let base = subdivide(&object.points, object.is_closed(), (radius * FREEFORM_DETAIL).max(1.0));
         object.points = base.clone();
         self.ed.selection = vec![id];
         self.drag = Some(Drag::Freeform { id, start: p, base, radius });
     }
 
-    fn subselect_down(&mut self, p: Vec2) {
+    fn subselect_down(&mut self, ev: &MouseDownEvent, p: Vec2) {
         let reach = 5.0 / self.zoom;
+        let near = |v: &Vec2| ((v.x - p.x).powi(2) + (v.y - p.y).powi(2)).sqrt() <= reach;
+        let mirror = !ev.modifiers.alt;
+        // Curve handles sit above the vertices they belong to.
+        for object in self.ed.selected() {
+            for (index, (pair, vertex)) in object.look.handles.iter().zip(&object.points).enumerate() {
+                if let Some(which) = (0..2).find(|w| pair[*w] != *vertex && near(&pair[*w])) {
+                    self.drag = Some(Drag::Handle { id: object.id, index, which, mirror });
+                    return;
+                }
+            }
+        }
+        let mut hit = None;
         for object in self.ed.selected() {
             if !matches!(object.shape, Shape::Line | Shape::Path { .. }) {
                 continue;
             }
-            let near = |v: &Vec2| ((v.x - p.x).powi(2) + (v.y - p.y).powi(2)).sqrt() <= reach;
             if let Some(index) = object.points.iter().position(near) {
-                self.drag = Some(Drag::Vertex { id: object.id, index });
-                return;
+                hit = Some((object.id, index));
+                break;
             }
+        }
+        if let Some((id, index)) = hit {
+            // Alt-dragging a vertex pulls new curve handles out of it.
+            if ev.modifiers.alt {
+                if let Some(object) = self.ed.object_mut(id) {
+                    if object.look.handles.len() != object.points.len() {
+                        object.look.handles = object.points.iter().map(|v| [*v, *v]).collect();
+                    }
+                }
+                self.drag = Some(Drag::Handle { id, index, which: 1, mirror: true });
+            } else {
+                self.drag = Some(Drag::Vertex { id, index });
+            }
+            return;
         }
         self.ed.selection = self.ed.doc.page().hit_test(p, self.tolerance()).into_iter().collect();
     }
@@ -1709,6 +2395,7 @@ impl Workspace {
             opacity: 1.0,
             visible: true,
             locked: false,
+            look: Default::default(),
         }
     }
 
@@ -1735,21 +2422,29 @@ impl Workspace {
             return;
         }
         self.pen.push(p);
+        self.pen_handles.push([p, p]);
+        self.drag = Some(Drag::PenHandle { index: self.pen.len() - 1 });
     }
 
     pub fn finish_pen(&mut self, closed: bool) {
         let points = std::mem::take(&mut self.pen);
+        let handles = std::mem::take(&mut self.pen_handles);
         if points.len() < 2 {
             return;
         }
         let bounds = Rect::of_points(&points);
-        let object = self.new_object("Path", Shape::Path { closed }, bounds, points);
+        let curved = handles.len() == points.len() && handles.iter().zip(&points).any(|(h, v)| h[0] != *v || h[1] != *v);
+        let mut object = self.new_object("Path", Shape::Path { closed }, bounds, points);
+        if curved {
+            object.look.handles = handles;
+            object.refit_to_points();
+        }
         self.add_new(object, "Pen");
     }
 
     fn begin_text(&mut self, p: Vec2) {
         let size = 24.0;
-        let (w, h) = measure_text("", size);
+        let (w, h) = fonts::measure("", size, &Default::default());
         let bounds = Rect { x: p.x, y: p.y, w, h };
         let mut object = self.new_object("Text", Shape::Text { content: String::new(), size }, bounds, Vec::new());
         object.fill = self.stroke.or(self.fill).or(Some(Color::BLACK));
@@ -1765,12 +2460,10 @@ impl Workspace {
     fn edit_text(&mut self, edit: impl FnOnce(&mut String)) {
         let Some(id) = self.text_edit else { return };
         let Some(object) = self.ed.object_mut(id) else { return };
-        if let Shape::Text { content, size } = &mut object.shape {
+        if let Shape::Text { content, .. } = &mut object.shape {
             edit(content);
-            let (w, h) = measure_text(content, *size);
-            object.bounds.w = w;
-            object.bounds.h = h;
         }
+        remeasure(object);
     }
 
     pub fn finish_text(&mut self) {
@@ -1789,23 +2482,95 @@ impl Workspace {
         let map = self.view_map();
         let p = map.to_doc(ev.position);
         self.cursor_doc = p;
-        let Some(drag) = self.drag.as_mut() else {
+        let Some(mut drag) = self.drag.take() else {
             if !self.pen.is_empty() || self.panel_showing(Panel::Info) {
                 cx.notify();
             }
             return;
         };
-        match drag {
-            Drag::Move { last } => {
-                let (dx, dy) = ((p.x - last.x).round(), (p.y - last.y).round());
+        match &mut drag {
+            Drag::Move { start, origin, applied } => {
+                let mut want = v2((p.x - start.x).round(), (p.y - start.y).round());
+                let moved = Rect { x: origin.x + want.x, y: origin.y + want.y, ..*origin };
+                let shift = self.snap_rect(moved);
+                want = v2(want.x + shift.x, want.y + shift.y);
+                let (dx, dy) = (want.x - applied.x, want.y - applied.y);
                 if dx != 0.0 || dy != 0.0 {
-                    last.x += dx;
-                    last.y += dy;
+                    *applied = want;
                     self.ed.for_selected(|o| o.translate(dx, dy));
                 }
             }
+            Drag::Rotate { center, start_angle, originals } => {
+                let mut angle = (p.y - center.y).atan2(p.x - center.x).to_degrees() - *start_angle;
+                if ev.modifiers.shift {
+                    angle = (angle / 15.0).round() * 15.0;
+                }
+                for original in originals.iter() {
+                    let mut turned = original.clone();
+                    if turned.rotate(angle, *center) {
+                        if let Some(object) = self.ed.object_mut(original.id) {
+                            *object = turned;
+                        }
+                    }
+                }
+                self.status = format!("Rotate {angle:.0}°");
+            }
+            Drag::Quad { handle, start, base, originals, distort, .. } => {
+                let quad = moved_quad(*base, *handle, v2(p.x - start.x, p.y - start.y), *distort);
+                if let Some(h) = Homography::between(*base, quad) {
+                    for original in originals.iter() {
+                        let mut changed = original.clone();
+                        if changed.apply_homography(&h) {
+                            if let Some(object) = self.ed.object_mut(original.id) {
+                                *object = changed;
+                            }
+                        }
+                    }
+                }
+            }
+            Drag::PenHandle { index } => {
+                if let (Some(anchor), Some(pair)) = (self.pen.get(*index).copied(), self.pen_handles.get_mut(*index)) {
+                    *pair = [v2(2.0 * anchor.x - p.x, 2.0 * anchor.y - p.y), p];
+                }
+            }
+            Drag::Handle { id, index, which, mirror } => {
+                let (index, which, mirror) = (*index, *which, *mirror);
+                if let Some(object) = self.ed.object_mut(*id) {
+                    if let (Some(anchor), Some(pair)) = (object.points.get(index).copied(), object.look.handles.get_mut(index)) {
+                        pair[which] = p;
+                        if mirror {
+                            pair[1 - which] = v2(2.0 * anchor.x - p.x, 2.0 * anchor.y - p.y);
+                        }
+                    }
+                    object.refit_to_points();
+                }
+            }
+            Drag::Guide { index } => {
+                if let Some(guide) = self.ed.doc.page_mut().guides.get_mut(*index) {
+                    guide.at = if guide.vertical { p.x.round() } else { p.y.round() };
+                }
+            }
+            Drag::MovePixels { id, start, before, mask, offset } => {
+                let delta = self.ed.object(*id).and_then(|o| Some((o.doc_to_pixel(p)?, o.doc_to_pixel(*start)?)));
+                if let Some((now, then)) = delta {
+                    let moved = ((now.x - then.x).round() as i64, (now.y - then.y).round() as i64);
+                    if moved != *offset {
+                        *offset = moved;
+                        let mut bitmap = (**before).clone();
+                        if let Some((cut, x, y)) = before.extract(mask) {
+                            bitmap.clear(mask);
+                            bitmap.paste_over(&cut, x as i64 + moved.0, y as i64 + moved.1);
+                        }
+                        if let Some(target) = self.ed.object_mut(*id).and_then(Object::bitmap_mut) {
+                            *target = bitmap;
+                        }
+                        let shifted = mask.shifted(moved.0, moved.1);
+                        self.pixel_sel = Some(PixelSelection { object: *id, edges: Arc::new(shifted.edges()), mask: Arc::new(shifted) });
+                    }
+                }
+            }
             Drag::Resize { handle, origin } => {
-                let target = resized(*origin, *handle, snap(p));
+                let target = resized(*origin, *handle, self.snap_point(snap(p)));
                 self.ed.for_selected(|o| o.set_bounds(target));
             }
             Drag::Marquee { current, .. } => *current = p,
@@ -1839,7 +2604,7 @@ impl Workspace {
                 *current = match (ev.modifiers.shift, self.tool) {
                     (true, Tool::Line | Tool::Knife) => constrain_angle(*start, raw),
                     (true, _) => constrain_square(*start, raw),
-                    _ => raw,
+                    _ => self.snap_point(raw),
                 };
             }
             Drag::Freehand { points, .. } => {
@@ -1852,7 +2617,14 @@ impl Workspace {
             Drag::Vertex { id, index } => {
                 let (id, index) = (*id, *index);
                 if let Some(object) = self.ed.object_mut(id) {
-                    object.points[index] = snap(p);
+                    let (old, new) = (object.points[index], snap(p));
+                    object.points[index] = new;
+                    if let Some(pair) = object.look.handles.get_mut(index) {
+                        for h in pair.iter_mut() {
+                            h.x += new.x - old.x;
+                            h.y += new.y - old.y;
+                        }
+                    }
                     object.refit_to_points();
                 }
             }
@@ -1862,15 +2634,37 @@ impl Workspace {
                 *last = ev.position;
             }
         }
+        self.drag = Some(drag);
         cx.notify();
     }
 
     pub fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else { return };
+        self.smart_lines.clear();
         match drag {
             Drag::Move { .. } => self.ed.commit("Move"),
             Drag::Resize { .. } => self.ed.commit("Scale"),
-            Drag::Vertex { .. } => self.ed.commit("Edit Path"),
+            Drag::Vertex { .. } | Drag::Handle { .. } => self.ed.commit("Edit Path"),
+            Drag::Rotate { .. } => {
+                self.ed.commit("Rotate");
+                self.status.clear();
+            }
+            Drag::Quad { distort, .. } => self.ed.commit(if distort { "Distort" } else { "Skew" }),
+            Drag::PenHandle { .. } => {}
+            Drag::Guide { index } => {
+                let page = self.ed.doc.page_mut();
+                let (w, h) = (page.width as f32, page.height as f32);
+                // A guide dragged off the page is removed.
+                if page.guides.get(index).is_some_and(|g| g.at < 0.0 || g.at > if g.vertical { w } else { h }) {
+                    page.guides.remove(index);
+                }
+                self.ed.commit("Guide");
+            }
+            Drag::MovePixels { offset, .. } => {
+                if offset != (0, 0) {
+                    self.ed.commit("Move Pixels");
+                }
+            }
             Drag::Marquee { start, current } => self.ed.select_in_rect(Rect::from_corners(start, current)),
             Drag::Create { start, current } => self.finish_create(start, current),
             Drag::Freehand { points, target } => self.finish_freehand(points, target),
@@ -2052,6 +2846,34 @@ impl Workspace {
             ("up", false, false) => Cmd::Arrange(Arrange::Forward),
             ("down", false, false) => Cmd::Arrange(Arrange::Backward),
             ("down", true, false) => Cmd::Arrange(Arrange::Back),
+            ("w", false, false) => Cmd::Close,
+            ("p", false, false) => Cmd::Print,
+            ("p", true, false) => Cmd::TextToPaths,
+            ("h", true, false) => Cmd::InsertWeb(WebKind::Hotspot),
+            ("v", true, false) => Cmd::PasteInside,
+            ("v", true, true) => Cmd::PasteAttributes,
+            ("d", true, false) => Cmd::Clone,
+            ("0", false, true) => Cmd::FitSelection,
+            (";", false, false) => Cmd::ShowGuides,
+            (";", false, true) => Cmd::LockGuides,
+            (";", true, false) => Cmd::SnapGuides,
+            ("g", true, true) => Cmd::SnapGrid,
+            ("i", true, false) => Cmd::SelectInverse,
+            ("t", false, true) => Cmd::TrimCanvas,
+            ("f", false, true) => Cmd::FitCanvas,
+            ("l", false, true) => Cmd::LockSelection,
+            ("l", true, true) => Cmd::UnlockAll,
+            ("z", true, true) => Cmd::FlattenSelection,
+            ("e", false, false) => Cmd::MergeDown,
+            ("k", false, false) => Cmd::SnapToPixel,
+            ("t", false, false) => Cmd::UseTool(Tool::Scale),
+            ("t", true, false) => Cmd::Param(ParamAction::NumericTransform),
+            ("9", true, false) => Cmd::Rotate { clockwise: true },
+            ("7", true, false) => Cmd::Rotate { clockwise: false },
+            ("b", true, false) => Cmd::TextBold,
+            ("u", true, false) => Cmd::TextUnderline,
+            ("x", true, true) => Cmd::RepeatFilter,
+            ("i", true, true) => Cmd::Filter(Filter::Invert),
             _ => return,
         };
         self.run(cmd, window, cx);
@@ -2101,6 +2923,9 @@ impl Workspace {
             "enter" => self.finish_pen(false),
             "escape" => {
                 self.pen.clear();
+                self.pen_handles.clear();
+                self.param_dialog = None;
+                self.effect_popup = None;
                 self.crop_area = None;
                 self.pixel_sel = None;
                 if self.drag.take().is_some() {
@@ -2185,6 +3010,13 @@ impl Workspace {
             FieldId::NewUrl => String::new(),
             FieldId::DialogW => self.size_dialog.map_or_else(String::new, |d| d.width.to_string()),
             FieldId::DialogH => self.size_dialog.map_or_else(String::new, |d| d.height.to_string()),
+            FieldId::GradientAngle => vector.and_then(|o| o.look.gradient).map_or_else(String::new, |g| number(g.angle)),
+            FieldId::Feather => number(vector.map_or(0.0, |o| o.look.feather)),
+            FieldId::EffectParam(index, setting) => match first.and_then(|o| o.look.effects.get(index)) {
+                Some(e) => number([e.distance, e.angle, e.blur, e.opacity * 100.0][setting.min(3) as usize]),
+                None => String::new(),
+            },
+            FieldId::Param(slot) => self.param_dialog.map_or_else(String::new, |d| number(d.values[slot.min(2)])),
         }
     }
 
@@ -2276,12 +3108,10 @@ impl Workspace {
             FieldId::TextSize => {
                 let Some(v) = number.filter(|v| *v >= 1.0) else { return };
                 self.ed.for_selected(|o| {
-                    if let Shape::Text { content, size } = &mut o.shape {
+                    if let Shape::Text { size, .. } = &mut o.shape {
                         *size = v;
-                        let (w, h) = measure_text(content, v);
-                        o.bounds.w = w;
-                        o.bounds.h = h;
                     }
+                    remeasure(o);
                 });
                 self.ed.commit("Text Size");
             }
@@ -2410,6 +3240,40 @@ impl Workspace {
                     }
                 }
             }
+            FieldId::GradientAngle => {
+                let Some(v) = number else { return };
+                self.ed.for_selected(|o| {
+                    if let Some(g) = &mut o.look.gradient {
+                        g.angle = v.rem_euclid(360.0);
+                    }
+                });
+                self.ed.commit("Gradient Angle");
+            }
+            FieldId::Feather => {
+                let Some(v) = number else { return };
+                self.ed.for_selected(|o| {
+                    if o.takes_color() {
+                        o.look.feather = v.clamp(0.0, 1000.0);
+                    }
+                });
+                self.ed.commit("Feather");
+            }
+            FieldId::EffectParam(index, setting) => {
+                let Some(v) = number else { return };
+                self.edit_effect(index, |e| match setting {
+                    0 => e.distance = v.clamp(0.0, 1000.0),
+                    1 => e.angle = v.rem_euclid(360.0),
+                    2 => e.blur = v.clamp(0.0, 250.0),
+                    _ => e.opacity = v.clamp(0.0, 100.0) / 100.0,
+                });
+            }
+            FieldId::Param(slot) => {
+                let Some(v) = number else { return };
+                let Some(dialog) = self.param_dialog.as_mut() else { return };
+                if let Some(spec) = dialog.action.params().get(slot) {
+                    dialog.values[slot] = v.clamp(spec.3, spec.4);
+                }
+            }
             FieldId::FindText => self.find_text = text.to_string(),
             FieldId::ReplaceText => self.replace_text = text.to_string(),
             FieldId::NewUrl if !cleared => {
@@ -2429,6 +3293,10 @@ impl Workspace {
             ColorTarget::Stroke => first.map_or(self.stroke, |o| o.stroke.map(|s| s.color)),
             ColorTarget::Canvas => self.ed.doc.page().canvas,
             ColorTarget::Matte => self.ed.doc.page().export.matte,
+            ColorTarget::GradientEnd => first.and_then(|o| o.look.gradient).map(|g| g.end),
+            ColorTarget::Effect(index) => {
+                self.ed.selected().first().and_then(|o| o.look.effects.get(index)).map(|e| e.color)
+            }
         }
     }
 
@@ -2459,7 +3327,95 @@ impl Workspace {
                 self.ed.commit("Canvas Color");
             }
             ColorTarget::Matte => self.set_export(|s| s.matte = color),
+            ColorTarget::GradientEnd => {
+                let Some(color) = color else { return };
+                self.ed.for_selected(|o| {
+                    if let Some(g) = &mut o.look.gradient {
+                        g.end = color;
+                    }
+                });
+                self.ed.commit("Gradient");
+            }
+            ColorTarget::Effect(index) => {
+                let Some(color) = color else { return };
+                self.edit_effect(index, |e| e.color = color);
+            }
         }
+    }
+
+    /// Changes one effect of the first selected object.
+    pub fn edit_effect(&mut self, index: usize, change: impl FnOnce(&mut Effect)) {
+        let Some(id) = self.ed.selection.first().copied() else { return };
+        if let Some(effect) = self.ed.object_mut(id).and_then(|o| o.look.effects.get_mut(index)) {
+            change(effect);
+            self.ed.commit("Edit Effect");
+        }
+    }
+
+    pub fn add_effect(&mut self, kind: EffectKind) {
+        let mut added = false;
+        self.ed.for_selected(|o| {
+            if !o.is_web() {
+                o.look.effects.push(Effect::new(kind));
+                added = true;
+            }
+        });
+        if added {
+            self.ed.commit(kind.label());
+            self.effect_popup = self.ed.selected().first().map(|o| o.look.effects.len() - 1);
+        }
+    }
+
+    pub fn remove_effect(&mut self, index: usize) {
+        let Some(id) = self.ed.selection.first().copied() else { return };
+        if let Some(object) = self.ed.object_mut(id) {
+            if index < object.look.effects.len() {
+                object.look.effects.remove(index);
+                self.effect_popup = None;
+                self.ed.commit("Delete Effect");
+            }
+        }
+    }
+
+    /// Fill kind 0 solid, 1 linear gradient, 2 radial gradient, 3 none.
+    pub fn set_fill_kind(&mut self, kind: usize) {
+        let fallback = self.fill.unwrap_or(Color::WHITE);
+        self.ed.for_selected(|o| {
+            if !o.takes_color() {
+                return;
+            }
+            match kind {
+                0 => {
+                    o.look.gradient = None;
+                    o.fill = o.fill.or(Some(fallback));
+                }
+                1 | 2 => {
+                    o.fill = o.fill.or(Some(fallback));
+                    let gradient_kind = if kind == 1 { GradientKind::Linear } else { GradientKind::Radial };
+                    let g = o.look.gradient.get_or_insert(Gradient { kind: gradient_kind, end: Color::BLACK, angle: 0.0 });
+                    g.kind = gradient_kind;
+                }
+                _ => {
+                    o.look.gradient = None;
+                    o.fill = None;
+                }
+            }
+        });
+        self.ed.commit("Fill Kind");
+    }
+
+    pub fn set_blend(&mut self, blend: Blend) {
+        self.ed.for_selected(|o| o.look.blend = blend);
+        self.ed.commit("Blend Mode");
+    }
+
+    pub fn set_dash(&mut self, dash: Dash) {
+        self.ed.for_selected(|o| o.look.dash = dash);
+        self.ed.commit("Stroke Style");
+    }
+
+    pub fn set_font(&mut self, family: &str) {
+        self.edit_text_style("Font", |t| t.family = family.to_string());
     }
 
     pub fn swap_colors(&mut self) {
@@ -2638,6 +3594,29 @@ mod tests {
         assert_eq!(selection_mode(m), MaskMode::Add);
         m.alt = true;
         assert_eq!(selection_mode(m), MaskMode::Subtract);
+    }
+
+    #[test]
+    fn skewing_a_side_shears_and_distorting_a_corner_moves_it_alone() {
+        let base = rect_corners(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 });
+        let sheared = moved_quad(base, 1, v2(4.0, 3.0), false);
+        assert_eq!(sheared[0], v2(4.0, 0.0));
+        assert_eq!(sheared[1], v2(14.0, 0.0));
+        assert_eq!(sheared[2], base[2]);
+        let spread = moved_quad(base, 0, v2(-2.0, 0.0), false);
+        assert_eq!(spread[0], v2(-2.0, 0.0));
+        assert_eq!(spread[1], v2(12.0, 0.0));
+        let distorted = moved_quad(base, 4, v2(3.0, 5.0), true);
+        assert_eq!(distorted[2], v2(13.0, 15.0));
+        assert_eq!(&distorted[..2], &base[..2]);
+    }
+
+    #[test]
+    fn snapping_picks_the_nearest_target_within_reach() {
+        let targets = [(100.0, None), (50.0, None)];
+        assert_eq!(snap_axis(&[97.0, 120.0], &targets, false, 5.0).map(|s| s.0), Some(3.0));
+        assert!(snap_axis(&[80.0], &targets, false, 5.0).is_none());
+        assert_eq!(snap_axis(&[70.0], &[], true, 3.0).map(|s| s.1), Some(72.0));
     }
 
     #[test]

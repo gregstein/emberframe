@@ -35,6 +35,7 @@ fn base(shape: Shape, name: &str, bounds: Rect, fill: Option<Color>, stroke: Opt
         opacity: 1.0,
         visible: true,
         locked: false,
+        look: Default::default(),
     }
 }
 

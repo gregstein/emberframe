@@ -1,184 +1,19 @@
 //! Rasterizes a page to PNG, and measures text with the same font used for export.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use anyhow::{anyhow, Context, Result};
-use tiny_skia::{
-    BlendMode, ColorU8, FillRule, FilterQuality, IntRect, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
-    PremultipliedColorU8, Stroke as SkStroke, Transform,
-};
+use tiny_skia::{IntRect, Pixmap, Transform};
 
-use crate::bitmap::Bitmap;
-use crate::model::{Color, Object, Page, Rect, Shape, Vec2, WebKind};
+use crate::model::{Object, Page, Rect, Shape, WebKind};
+use crate::render::draw_page;
 
-pub const LINE_HEIGHT: f32 = 1.2;
-
-fn font() -> Option<&'static FontVec> {
-    static FONT: OnceLock<Option<FontVec>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        let bytes = std::fs::read("C:/Windows/Fonts/segoeui.ttf").ok()?;
-        FontVec::try_from_vec(bytes).ok()
-    })
-    .as_ref()
-}
-
-/// Converts an em size, as used by the canvas, to the font's pixel-height scale.
-fn em_scale(font: &FontVec, size: f32) -> PxScale {
-    match font.units_per_em() {
-        Some(units) => PxScale::from(size * font.height_unscaled() / units),
-        None => PxScale::from(size),
-    }
-}
-
-/// Returns the width and height of multi-line text at `size` pixels.
-pub fn measure_text(content: &str, size: f32) -> (f32, f32) {
-    let line_count = content.split('\n').count() as f32;
-    let width = content
-        .split('\n')
-        .map(|line| match font() {
-            Some(f) => {
-                let scaled = f.as_scaled(em_scale(f, size));
-                line.chars().map(|c| scaled.h_advance(scaled.glyph_id(c))).sum::<f32>()
-            }
-            None => line.chars().count() as f32 * size * 0.55,
-        })
-        .fold(0.0, f32::max);
-    (width.max(size * 0.5), line_count * size * LINE_HEIGHT)
-}
-
-fn sk_paint(color: Color, opacity: f32) -> Paint<'static> {
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
-    paint.set_color_rgba8(color.r, color.g, color.b, (color.a as f32 * opacity) as u8);
-    paint
-}
-
-fn sk_path(points: &[Vec2], closed: bool) -> Option<tiny_skia::Path> {
-    let (first, rest) = points.split_first()?;
-    let mut builder = PathBuilder::new();
-    builder.move_to(first.x, first.y);
-    for p in rest {
-        builder.line_to(p.x, p.y);
-    }
-    if closed {
-        builder.close();
-    }
-    builder.finish()
-}
-
-fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, color: Color, coverage: f32) {
-    let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
-    if x < 0 || y < 0 || x >= w || y >= h {
-        return;
-    }
-    let alpha = (color.a as f32 / 255.0 * coverage).clamp(0.0, 1.0);
-    let index = (y * w + x) as usize;
-    let dst = pixmap.pixels()[index];
-    let over = |src: u8, dst: u8| (src as f32 * alpha + dst as f32 * (1.0 - alpha)).round() as u8;
-    let a = (255.0 * alpha + dst.alpha() as f32 * (1.0 - alpha)).round() as u8;
-    let min = |c: u8| c.min(a);
-    if let Some(px) = PremultipliedColorU8::from_rgba(
-        min(over(color.r, dst.red())),
-        min(over(color.g, dst.green())),
-        min(over(color.b, dst.blue())),
-        a,
-    ) {
-        pixmap.pixels_mut()[index] = px;
-    }
-}
-
-fn draw_text(pixmap: &mut Pixmap, object: &Object, content: &str, size: f32) {
-    let Some(font) = font() else { return };
-    let Some(fill) = object.fill else { return };
-    let color = Color { a: (fill.a as f32 * object.opacity) as u8, ..fill };
-    let scale = em_scale(font, size);
-    let scaled = font.as_scaled(scale);
-    let line_height = size * LINE_HEIGHT;
-    let lead = (line_height - (scaled.ascent() - scaled.descent())) / 2.0;
-    for (row, line) in content.split('\n').enumerate() {
-        let mut caret = object.bounds.x;
-        let baseline = object.bounds.y + row as f32 * line_height + lead + scaled.ascent();
-        for ch in line.chars() {
-            let id = scaled.glyph_id(ch);
-            let glyph = id.with_scale_and_position(scale, ab_glyph::point(caret, baseline));
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let b = outlined.px_bounds();
-                outlined.draw(|gx, gy, coverage| {
-                    blend_pixel(pixmap, b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, color, coverage);
-                });
-            }
-            caret += scaled.h_advance(id);
-        }
-    }
-}
-
-fn draw_bitmap(target: &mut Pixmap, object: &Object, bitmap: &Bitmap) {
-    let Some(mut source) = Pixmap::new(bitmap.width(), bitmap.height()) else { return };
-    for (dst, px) in source.pixels_mut().iter_mut().zip(bitmap.rgba().chunks_exact(4)) {
-        *dst = ColorU8::from_rgba(px[0], px[1], px[2], px[3]).premultiply();
-    }
-    let b = object.bounds;
-    let (sx, sy) = (b.w / bitmap.width() as f32, b.h / bitmap.height() as f32);
-    let quality = if sx == 1.0 && sy == 1.0 && b.x.fract() == 0.0 && b.y.fract() == 0.0 {
-        FilterQuality::Nearest
-    } else {
-        FilterQuality::Bilinear
-    };
-    let paint = PixmapPaint { opacity: object.opacity, blend_mode: BlendMode::SourceOver, quality };
-    target.draw_pixmap(0, 0, source.as_ref(), &paint, Transform::from_row(sx, 0.0, 0.0, sy, b.x, b.y), None);
-}
-
-fn draw_object(pixmap: &mut Pixmap, object: &Object) {
-    if !object.visible || object.is_web() {
-        return;
-    }
-    if object.is_instance() {
-        for part in object.instance_parts() {
-            draw_object(pixmap, &part);
-        }
-        return;
-    }
-    if let Shape::Text { content, size } = &object.shape {
-        draw_text(pixmap, object, content, *size);
-        return;
-    }
-    if let Shape::Image { bitmap } = &object.shape {
-        draw_bitmap(pixmap, object, bitmap);
-        return;
-    }
-    if let Some(fill) = object.fill {
-        if let Some(path) = sk_path(&object.outline(), object.is_closed()) {
-            pixmap.fill_path(&path, &sk_paint(fill, object.opacity), FillRule::EvenOdd, Transform::identity(), None);
-        }
-    }
-    if let Some(stroke) = object.stroke {
-        let style = SkStroke {
-            width: stroke.width.max(0.1),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..SkStroke::default()
-        };
-        for (run, closed) in object.stroke_runs() {
-            if let Some(path) = sk_path(&run, closed) {
-                pixmap.stroke_path(&path, &sk_paint(stroke.color, object.opacity), &style, Transform::identity(), None);
-            }
-        }
-    }
-}
+pub use crate::fonts::{measure_text, LINE_HEIGHT};
 
 pub fn render_page(page: &Page) -> Result<Pixmap> {
     let mut pixmap = Pixmap::new(page.width.max(1), page.height.max(1))
         .ok_or_else(|| anyhow!("canvas size {}x{} is too large", page.width, page.height))?;
-    if let Some(c) = page.canvas {
-        pixmap.fill(tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a));
-    }
-    for layer in page.layers.iter().filter(|l| l.visible) {
-        for object in &layer.objects {
-            draw_object(&mut pixmap, object);
-        }
-    }
+    draw_page(&mut pixmap, page, Transform::identity(), 1.0, true);
     Ok(pixmap)
 }
 
@@ -287,7 +122,9 @@ fn flatten_on_white(image: &image::RgbaImage) -> image::RgbImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Rect, Stroke};
+    use crate::bitmap::Bitmap;
+    use crate::model::{Color, Rect, Stroke, TextStyle, Vec2};
+    use ab_glyph::Font;
 
     fn page() -> Page {
         Page::new("t", 40, 40)
@@ -310,6 +147,7 @@ mod tests {
             opacity: 1.0,
             visible: true,
             locked: false,
+            look: Default::default(),
         }
     }
 
@@ -459,7 +297,8 @@ mod tests {
 
     #[test]
     fn text_is_measured_at_em_size() {
-        let Some(f) = font() else { return };
+        let Some(face) = crate::fonts::face(&TextStyle::default()) else { return };
+        let f = face.font;
         let id = f.glyph_id('H');
         let upem = f.units_per_em().unwrap();
         let expected = 4.0 * f.h_advance_unscaled(id) / upem * 100.0;

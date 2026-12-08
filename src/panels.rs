@@ -9,13 +9,31 @@ use crate::autoshape::AutoKind;
 use crate::canvas_view::paint_thumbnail;
 use crate::library::common_items;
 use crate::menus::{Cmd, Panel, COLOR_TOOLS, DOCK_GROUPS, TOOL_SECTIONS, ZOOM_LEVELS};
-use crate::model::{Align, Color, Object, Rect, Shape, Stroke};
+use crate::model::{Align, Blend, Color, Dash, EffectKind, Object, Rect, Shape, Stroke};
 use crate::bitmap::Filter;
 use crate::optimize::{format_size, ExportFormat, PRESETS};
 use crate::paths::PathOp;
 use crate::theme::*;
 use crate::ui::{color_icon, color_u32, icon, label, tip};
 use crate::workspace::{ColorTarget, Combo, FieldId, FindMode, SizeDialogKind, Workspace};
+
+/// Effects offered by the + menu of the Properties panel.
+const EFFECT_MENU: [EffectKind; 13] = [
+    EffectKind::DropShadow,
+    EffectKind::InnerShadow,
+    EffectKind::Glow,
+    EffectKind::InnerGlow,
+    EffectKind::Bevel,
+    EffectKind::Adjust(Filter::GaussianBlur { radius: 3.0 }),
+    EffectKind::Adjust(Filter::Blur),
+    EffectKind::Adjust(Filter::Sharpen),
+    EffectKind::Adjust(Filter::HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0 }),
+    EffectKind::Adjust(Filter::BrightnessContrast { brightness: 0.0, contrast: 0.0 }),
+    EffectKind::Adjust(Filter::Grayscale),
+    EffectKind::Adjust(Filter::Invert),
+    EffectKind::Adjust(Filter::AddNoise { amount: 20.0 }),
+];
+pub const FILL_KINDS: [&str; 4] = ["Solid", "Linear", "Radial", "None"];
 
 const TILE: f32 = 44.0;
 /// Width of a tile with its name underneath.
@@ -49,6 +67,7 @@ fn style_preview(fill: Option<Color>, stroke: Option<Stroke>, opacity: f32) -> O
         opacity,
         visible: true,
         locked: false,
+        look: Default::default(),
     }
 }
 
@@ -354,6 +373,42 @@ impl Workspace {
                     )
                 })
                 .collect(),
+            Combo::FillKind => FILL_KINDS
+                .iter()
+                .enumerate()
+                .map(|(kind, text)| item((*text).into(), self.fill_kind() == kind, cx, Box::new(move |this, _, _| this.set_fill_kind(kind))))
+                .collect(),
+            Combo::StrokeStyle => Dash::ALL
+                .iter()
+                .map(|dash| {
+                    let dash = *dash;
+                    let current = self.ed.selected().first().is_some_and(|o| o.look.dash == dash);
+                    item(dash.label().into(), current, cx, Box::new(move |this, _, _| this.set_dash(dash)))
+                })
+                .collect(),
+            Combo::Blend => Blend::ALL
+                .iter()
+                .map(|blend| {
+                    let blend = *blend;
+                    let current = self.ed.selected().first().is_some_and(|o| o.look.blend == blend);
+                    item(blend.label().into(), current, cx, Box::new(move |this, _, _| this.set_blend(blend)))
+                })
+                .collect(),
+            Combo::Font => crate::fonts::families()
+                .iter()
+                .map(|family| {
+                    let family = *family;
+                    let current = self.ed.selected().first().is_some_and(|o| o.look.text.family == family);
+                    item(family.into(), current, cx, Box::new(move |this, _, _| this.set_font(family)))
+                })
+                .collect(),
+            Combo::AddEffect => EFFECT_MENU
+                .iter()
+                .map(|kind| {
+                    let kind = *kind;
+                    item(kind.label().into(), false, cx, Box::new(move |this, _, _| this.add_effect(kind)))
+                })
+                .collect(),
             Combo::PanelMenu(group) => {
                 let collapse = if self.groups[group].collapsed { "Expand Panel Group" } else { "Collapse Panel Group" };
                 vec![
@@ -376,7 +431,20 @@ impl Workspace {
         Some(
             deferred(
                 anchored().position(position).snap_to_window().child(
-                    div().occlude().w(px(170.)).py_1().flex().flex_col().bg(rgb(PANEL_RAISED)).border_1().border_color(rgb(BORDER)).shadow_md().children(items),
+                    div()
+                        .id("combo-popup")
+                        .occlude()
+                        .w(px(170.))
+                        .max_h(px(420.))
+                        .overflow_y_scroll()
+                        .py_1()
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(PANEL_RAISED))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .shadow_md()
+                        .children(items),
                 ),
             )
             .with_priority(2)
@@ -613,6 +681,191 @@ impl Workspace {
             .with_priority(1)
             .into_any_element(),
         )
+    }
+
+    /// Fill kind of the first selected object, as an index into `FILL_KINDS`.
+    pub(crate) fn fill_kind(&self) -> usize {
+        let Some(first) = self.ed.selected().into_iter().find(|o| o.takes_color()) else { return 0 };
+        match (first.fill, first.look.gradient) {
+            (None, _) => 3,
+            (_, Some(g)) if g.kind == crate::model::GradientKind::Radial => 2,
+            (_, Some(_)) => 1,
+            _ => 0,
+        }
+    }
+
+    fn dialog_frame(title: impl Into<SharedString>, width: f32) -> Div {
+        div()
+            .w(px(width))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .shadow_lg()
+            .child(div().font_weight(FontWeight::BOLD).child(title.into()))
+    }
+
+    /// The settings dialog of a command such as Gaussian Blur or Numeric Transform.
+    pub(crate) fn param_dialog_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.param_dialog?;
+        let mut frame = Self::dialog_frame(dialog.action.title(), 260.);
+        for (slot, (name, unit, ..)) in dialog.action.params().iter().enumerate() {
+            frame = frame.child(labelled_row(*name, 74., div().flex().items_center().gap_1().child(self.field(FieldId::Param(slot), 70., cx)).child(label(*unit))));
+        }
+        frame = frame.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_1()
+                .child(self.text_button("OK", true, cx, |this, window, cx| this.apply_param_dialog(window, cx)))
+                .child(self.text_button("Cancel", true, cx, |this, _, _| {
+                    this.field = None;
+                    this.param_dialog = None;
+                })),
+        );
+        Some(
+            deferred(div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().occlude().child(frame))
+                .with_priority(1)
+                .into_any_element(),
+        )
+    }
+
+    /// Settings of one live effect of the first selected object.
+    pub(crate) fn effect_dialog_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let index = self.effect_popup?;
+        let effect = *self.ed.selected().first()?.look.effects.get(index)?;
+        let kind = effect.kind;
+        let row = |this: &Self, name: &'static str, setting: u8, unit: &'static str, cx: &mut Context<Self>| {
+            labelled_row(name, 64., div().flex().items_center().gap_1().child(this.field(FieldId::EffectParam(index, setting), 60., cx)).child(label(unit)))
+        };
+        let mut frame = Self::dialog_frame(kind.label(), 240.);
+        if kind.uses_color() {
+            frame = frame.child(labelled_row("Color:", 64., self.swatch(ColorTarget::Effect(index), 18., cx)));
+            frame = frame.child(row(self, "Opacity:", 3, "%", cx));
+        }
+        if kind.uses_offset() {
+            frame = frame.child(row(self, "Distance:", 0, "px", cx)).child(row(self, "Angle:", 1, "°", cx));
+        }
+        if kind.uses_color() || matches!(kind, EffectKind::Adjust(Filter::GaussianBlur { .. })) {
+            frame = frame.child(row(self, if kind.uses_color() { "Softness:" } else { "Radius:" }, 2, "px", cx));
+        }
+        if !kind.uses_color() && !matches!(kind, EffectKind::Adjust(Filter::GaussianBlur { .. })) {
+            frame = frame.child(label("This filter has no settings."));
+        }
+        frame = frame.child(
+            div()
+                .flex()
+                .justify_between()
+                .child(self.text_button("Delete", true, cx, move |this, _, _| this.remove_effect(index)))
+                .child(self.text_button("Done", true, cx, |this, _, _| {
+                    this.commit_field();
+                    this.effect_popup = None;
+                })),
+        );
+        Some(
+            deferred(anchored().position(self.effect_anchor).snap_to_window().child(div().occlude().child(frame)))
+                .with_priority(1)
+                .into_any_element(),
+        )
+    }
+
+    /// The Effects column of the Properties panel: one row per live effect and an add menu.
+    pub(crate) fn effects_column(&self, cx: &mut Context<Self>) -> Div {
+        let effects = self.ed.selected().first().map(|o| o.look.effects.clone()).unwrap_or_default();
+        let rows: Vec<_> = effects
+            .iter()
+            .enumerate()
+            .map(|(index, effect)| {
+                div()
+                    .h(px(18.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .child(
+                        div()
+                            .size(px(12.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(INPUT))
+                            .border_1()
+                            .border_color(rgb(INPUT_BORDER))
+                            .when(effect.enabled, |d| d.child(icon("check", 9., TEXT)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.finish_pending();
+                                    this.keep_overlays = true;
+                                    this.edit_effect(index, |e| e.enabled = !e.enabled);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().overflow_hidden().child(effect.kind.label()).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                this.finish_pending();
+                                this.keep_overlays = true;
+                                this.effect_popup = Some(index);
+                                this.effect_anchor = ev.position;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+            })
+            .collect();
+        div()
+            .w(px(170.))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(label("Filters:"))
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    this.finish_pending();
+                                    this.keep_overlays = true;
+                                    this.effect_anchor = ev.position;
+                                    this.open_combo = Some((Combo::AddEffect, ev.position));
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon("plus", 10., TEXT)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("effects")
+                    .h(px(58.))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .bg(rgb(LIST))
+                    .border_1()
+                    .border_color(rgb(INPUT_BORDER))
+                    .children(rows),
+            )
     }
 
     // ---- States ---------------------------------------------------------------------

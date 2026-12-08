@@ -1,4 +1,5 @@
-//! Original icons, served to GPUI as in-memory SVG assets.
+//! Icons, served to GPUI as in-memory SVG assets. Tool icons come from Phosphor
+//! Icons (MIT, see `icons/phosphor.rs`); the rest are drawn for this project.
 //!
 //! Plain icons are one black shape tinted when drawn. Colored icons are a stack of
 //! such shapes, which keeps them crisp at every display scale and easy to grey out.
@@ -7,6 +8,8 @@ use std::borrow::Cow;
 
 use anyhow::Result;
 use gpui::{AssetSource, SharedString};
+
+mod phosphor;
 
 const INK: u32 = 0x1c1c1c;
 const STEEL: u32 = 0x6b7a8c;
@@ -27,91 +30,10 @@ type Layer = (u32, &'static str);
 
 /// The layers of a colored icon, painted first to last.
 pub fn colored(name: &str) -> Option<&'static [Layer]> {
+    if let Some(layers) = phosphor::tool(name) {
+        return Some(layers);
+    }
     Some(match name {
-        "pointer" => &[(INK, r#"<path fill="black" d="M4 1.5l9 8H8.700l2.300 4.800-1.800.9-2.300-4.900L4 13.500z"/>"#)],
-        "subselect" => &[
-            (PAPER, r#"<path fill="black" stroke="none" d="M4 1.500l9 8H8.700l2.300 4.800-1.800.9-2.300-4.900L4 13.500z"/>"#),
-            (INK, r#"<path d="M4 1.500l9 8H8.700l2.300 4.800-1.800.9-2.300-4.900L4 13.500z"/>"#),
-        ],
-        "scale" => &[
-            (SKY, r#"<rect x="3" y="5" width="8" height="8" fill="black" stroke="none"/>"#),
-            (INK, r#"<rect x="3" y="5" width="8" height="8"/><path d="M8.500 7.500L14 2M10.500 2H14v3.500"/>"#),
-        ],
-        "crop" => &[(INK, r#"<path stroke-width="1.700" d="M4.500 1v10.500H15M1 4.500h10.500V15"/>"#)],
-        "marquee" => &[(INK, r#"<rect x="2.500" y="3.500" width="11" height="9" stroke-dasharray="2 1.600"/>"#)],
-        "lasso" => &[
-            (INK, r#"<ellipse cx="8" cy="6.500" rx="5.500" ry="4" stroke-dasharray="2 1.400"/>"#),
-            (TAN, r#"<path stroke-width="1.500" d="M5 10c-1 1.500 0 3.500 1.500 3.500"/>"#),
-        ],
-        "wand" => &[
-            (INK, r#"<path stroke-width="1.700" d="M2.500 14l7.500-7.500"/>"#),
-            (YELLOW, r#"<path stroke-width="1.400" d="M11.500 1.500v3M11.500 7v2M8 4.500H6.500M15 4.500h-1.500M9 2.500l1 1M14 2.500l-1 1"/>"#),
-        ],
-        "brush" => &[
-            (TAN, r#"<path fill="black" d="M14 2l-6.500 6.500-1.500-1.500L12.500.5z" transform="translate(0 .5)"/>"#),
-            (BLUE, r#"<path fill="black" stroke="none" d="M6 8.500c-2 .3-2.500 2-2.700 3.200-.1.700-.7 1.300-1.300 1.500 2.500.8 5.600 0 5.900-3z"/>"#),
-        ],
-        "pencil" => &[
-            (YELLOW, r#"<path fill="black" stroke="none" d="M3.300 10.200l7.700-7.700 2.500 2.500-7.700 7.700z"/>"#),
-            (PEACH, r#"<path fill="black" stroke="none" d="M2.500 13.500l.8-3.300 2.500 2.500z"/>"#),
-            (INK, r#"<path d="M2.500 13.500l.8-3.300 7.700-7.700 2.500 2.500-7.700 7.700z"/>"#),
-        ],
-        "eraser" => &[
-            (PINK, r#"<path fill="black" stroke="none" d="M6 13.500l-3.500-3.500L9.500 3 14 7.500l-6 6z"/>"#),
-            (PAPER, r#"<path fill="black" stroke="none" d="M6 13.500l-3.500-3.500 3.500-3.500L10.500 11l-2.500 2.500z"/>"#),
-            (INK, r#"<path d="M6 13.500l-3.500-3.500L9.500 3 14 7.500l-6 6zM6 6.500L10.500 11"/>"#),
-        ],
-        "blur" => &[
-            (SKY, r#"<path fill="black" stroke="none" d="M8 2c2.700 3.300 4.200 5.400 4.200 7.400a4.200 4.200 0 01-8.400 0C3.800 7.400 5.300 5.300 8 2z"/>"#),
-            (BLUE, r#"<path d="M8 2c2.700 3.300 4.200 5.400 4.200 7.400a4.200 4.200 0 01-8.400 0C3.800 7.400 5.300 5.300 8 2z"/>"#),
-        ],
-        "stamp" => &[
-            (TAN, r#"<path fill="black" stroke="none" d="M6.500 8V6.500a1.500 1.500 0 113 0V8l1 2.500h-5z"/>"#),
-            (STEEL, r#"<path fill="black" stroke="none" d="M2.500 10.500h11v2.500h-11z"/>"#),
-            (INK, r#"<path d="M6.500 8V6.500a1.500 1.500 0 113 0V8l1 2.500h3v2h-11v-2h3zM3 14.500h10"/>"#),
-        ],
-        "eyedropper" => &[
-            (SKY, r#"<path fill="black" stroke="none" d="M9.500 4.500l2 2-6.500 6.500H3v-2z"/>"#),
-            (INK, r#"<path d="M9.500 4.500l2 2-6.500 6.500H3v-2zM9 2.500l4.500 4.500"/>"#),
-            (INK, r#"<path fill="black" d="M11 2.500a1.400 1.400 0 012.500 2.500"/>"#),
-        ],
-        "bucket" => &[
-            (STEEL, r#"<path fill="black" stroke="none" d="M7 2.500l6 6-5 5-6-6z"/>"#),
-            (ORANGE, r#"<path fill="black" stroke="none" d="M3.500 6.500h8l1.500 2-5 5-6-6z"/>"#),
-            (INK, r#"<path d="M7 2.500l6 6-5 5-6-6z"/>"#),
-            (BLUE, r#"<path fill="black" d="M14 11.500c0 1-.5 2-1 2s-1-1-1-2 1-2 1-2 1 1 1 2z"/>"#),
-        ],
-        "line" => &[(INK, r#"<path stroke-width="1.400" d="M3 13L13 3"/>"#)],
-        "pen" => &[
-            (STEEL, r#"<path fill="black" stroke="none" d="M8 1.500l3.500 7L9 13H7L4.500 8.500z"/>"#),
-            (INK, r#"<path d="M8 1.500l3.500 7L9 13H7L4.500 8.500zM8 1.500V7M6.500 14.500h3"/><circle cx="8" cy="8" r="1"/>"#),
-        ],
-        "rect" => &[
-            (STEEL, r#"<rect x="2.500" y="3.500" width="11" height="9" fill="black" stroke="none"/>"#),
-            (INK, r#"<rect x="2.500" y="3.500" width="11" height="9"/>"#),
-        ],
-        "ellipse" => &[
-            (STEEL, r#"<ellipse cx="8" cy="8" rx="6" ry="4.800" fill="black" stroke="none"/>"#),
-            (INK, r#"<ellipse cx="8" cy="8" rx="6" ry="4.800"/>"#),
-        ],
-        "text" => &[(INK, r#"<path stroke-width="2" d="M3 3.500h10M8 3.500v9.500"/><path d="M5.500 13h5"/>"#)],
-        "freeform" => &[
-            (INK, r#"<path d="M2.500 12c2-7 4-7 5.500-4s3.500 3 5.500-4"/>"#),
-            (BLUE, r#"<circle cx="8" cy="8" r="1.800" fill="black"/>"#),
-        ],
-        "knife" => &[
-            (GRAY, r#"<path fill="black" stroke="none" d="M2 14L10 3l3 2-6 6z"/>"#),
-            (INK, r#"<path d="M2 14L10 3l3 2-6 6z"/>"#),
-        ],
-        "hotspot" => &[
-            (SKY, r#"<rect x="2.500" y="3.500" width="11" height="9" fill="black" stroke="none"/>"#),
-            (BLUE, r#"<rect x="2.500" y="3.500" width="11" height="9"/>"#),
-            (INK, r#"<path fill="black" stroke="none" d="M7 6l5 4.500H9.500l1 2.300-1 .4-1-2.300L7 12.500z"/>"#),
-        ],
-        "slice" => &[
-            (LIME, r#"<rect x="2.500" y="2.500" width="11" height="11" fill="black" stroke="none"/>"#),
-            (GREEN, r#"<rect x="2.500" y="2.500" width="11" height="11"/><path d="M2.500 7h11M7 7v6.500"/>"#),
-        ],
         "hide" => &[
             (BLUE, r#"<rect x="1.500" y="2.500" width="13" height="11"/>"#),
             (LIME, r#"<rect x="4" y="5" width="8" height="6" fill="black" stroke="none"/>"#),
@@ -121,14 +43,6 @@ pub fn colored(name: &str) -> Option<&'static [Layer]> {
             (BLUE, r#"<rect x="1.500" y="2.500" width="13" height="11"/>"#),
             (LIME, r#"<rect x="4" y="5" width="8" height="6" fill="black" stroke="none"/>"#),
             (GREEN, r#"<rect x="4" y="5" width="8" height="6"/>"#),
-        ],
-        "hand" => &[
-            (PEACH, r#"<path fill="black" stroke="none" d="M5 8V3.500a1 1 0 012 0V7m0-4a1 1 0 012 0v4m0-3a1 1 0 012 0v4m0-2a1 1 0 012 0v4c0 3-2 5-4.500 5S5 13 3 9.800c-.6-1 .8-1.900 1.600-1z"/>"#),
-            (INK, r#"<path d="M5 8V3.500a1 1 0 012 0V7m0-4a1 1 0 012 0v4m0-3a1 1 0 012 0v4m0-2a1 1 0 012 0v4c0 3-2 5-4.500 5S5 13 3 9.800c-.6-1 .8-1.900 1.600-1z"/>"#),
-        ],
-        "zoom" => &[
-            (SKY, r#"<circle cx="6.500" cy="6.500" r="4.500" fill="black" stroke="none"/>"#),
-            (INK, r#"<circle cx="6.500" cy="6.500" r="4.500"/><path stroke-width="2" d="M10 10l4.500 4.500"/>"#),
         ],
         "new" => &[
             (PAPER, r#"<path fill="black" stroke="none" d="M3.500 1.500h6l3 3v10h-9z"/>"#),
@@ -281,6 +195,9 @@ pub fn colored(name: &str) -> Option<&'static [Layer]> {
 
 /// Single-color icons, tinted when drawn.
 fn plain(name: &str) -> Option<&'static str> {
+    if let Some(body) = phosphor::plain(name) {
+        return Some(body);
+    }
     Some(match name {
         "align-left" => r#"<path d="M2 1.500v13"/><rect x="4" y="3.500" width="9" height="3"/><rect x="4" y="9.500" width="5.500" height="3"/>"#,
         "align-center-x" => r#"<path d="M8 1.500v13"/><rect x="3" y="3.500" width="10" height="3"/><rect x="5" y="9.500" width="6" height="3"/>"#,

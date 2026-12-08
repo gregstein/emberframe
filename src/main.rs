@@ -3,7 +3,9 @@
 mod autoshape;
 mod bitmap;
 mod canvas_view;
+mod edit_ops;
 mod export;
+mod fonts;
 mod icons;
 mod library;
 mod menus;
@@ -11,6 +13,7 @@ mod model;
 mod optimize;
 mod panels;
 mod paths;
+mod render;
 mod theme;
 mod ui;
 mod workspace;

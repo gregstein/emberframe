@@ -733,6 +733,7 @@ impl Workspace {
             opacity: 1.0,
             visible: true,
             locked: false,
+            look: Default::default(),
         };
         let mut objects = vec![background];
         objects.extend(page.layers.iter().filter(|l| l.visible).flat_map(|l| &l.objects).filter(|o| o.visible).cloned());
@@ -827,7 +828,37 @@ impl Workspace {
                 extra = extra.child(div().flex().items_center().gap_1().child(label("Roundness:")).child(self.field(FieldId::Radius, 44., cx)));
             }
             crate::model::Shape::Text { .. } => {
-                extra = extra.child(div().flex().items_center().gap_1().child(label("Size:")).child(self.field(FieldId::TextSize, 44., cx)));
+                let style = &first.look.text;
+                let toggle = |_: &Self, name: &'static str, hint: &'static str, on: bool, cmd: Cmd, cx: &mut Context<Self>| {
+                    div()
+                        .id(hint)
+                        .size(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(tip(hint))
+                        .when(on, |d| d.bg(rgb(INPUT)).border_1().border_color(rgb(INPUT_BORDER)))
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.run(cmd, window, cx)))
+                        .child(icon(name, 12., TEXT))
+                        .into_any_element()
+                };
+                use crate::model::TextAlign;
+                extra = extra
+                    .child(div().flex().items_center().gap_1().child(self.combo(Combo::Font, style.family.clone(), 130., cx)).child(self.field(FieldId::TextSize, 36., cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(toggle(self, "text-bold", "Bold", style.bold, Cmd::TextBold, cx))
+                            .child(toggle(self, "text-italic", "Italic", style.italic, Cmd::TextItalic, cx))
+                            .child(toggle(self, "text-underline", "Underline", style.underline, Cmd::TextUnderline, cx))
+                            .child(div().w(px(6.)))
+                            .child(toggle(self, "text-left", "Align Left", style.align == TextAlign::Left, Cmd::TextAlign(TextAlign::Left), cx))
+                            .child(toggle(self, "text-center", "Centered", style.align == TextAlign::Center, Cmd::TextAlign(TextAlign::Center), cx))
+                            .child(toggle(self, "text-right", "Align Right", style.align == TextAlign::Right, Cmd::TextAlign(TextAlign::Right), cx)),
+                    );
             }
             crate::model::Shape::Web { kind: crate::model::WebKind::Hotspot, .. } => {
                 extra = extra.child(div().flex().items_center().gap_1().child(label("Link:")).child(self.field(FieldId::Url, 220., cx)));
@@ -843,6 +874,10 @@ impl Workspace {
                 .child(this.swatch(target, 18., cx))
                 .child(this.field(hex, 66., cx))
         };
+        let fill_kind = self.fill_kind();
+        let vector = selected.iter().find(|o| o.takes_color()).copied();
+        let dash = vector.map_or("Solid", |o| o.look.dash.label());
+        let blend = first.look.blend.label();
         shell
             .child(div().w(px(110.)).overflow_hidden().flex().flex_col().gap_1().child(div().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(title)).when(single, |d| d.child(label(first.name.clone()))))
             .child(
@@ -859,13 +894,41 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(color_line(self, "Fill:", ColorTarget::Fill, FieldId::FillHex, cx))
-                        .child(color_line(self, "Stroke:", ColorTarget::Stroke, FieldId::StrokeHex, cx))
-                        .child(div().flex().items_center().gap_1().child(div().w(px(34.)).child(label("Width:"))).child(self.field(FieldId::StrokeWidth, 44., cx))),
+                        .child(color_line(self, "Fill:", ColorTarget::Fill, FieldId::FillHex, cx).child(self.combo(Combo::FillKind, crate::panels::FILL_KINDS[fill_kind], 64., cx)))
+                        .when(matches!(fill_kind, 1 | 2), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().w(px(34.)).child(label("To:")))
+                                    .child(self.swatch(ColorTarget::GradientEnd, 18., cx))
+                                    .when(fill_kind == 1, |d| d.child(label("Angle:")).child(self.field(FieldId::GradientAngle, 36., cx))),
+                            )
+                        })
+                        .child(color_line(self, "Stroke:", ColorTarget::Stroke, FieldId::StrokeHex, cx).child(self.combo(Combo::StrokeStyle, dash, 64., cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().w(px(34.)).child(label("Width:")))
+                                .child(self.field(FieldId::StrokeWidth, 36., cx))
+                                .child(label("Edge:"))
+                                .child(self.field(FieldId::Feather, 30., cx)),
+                        ),
                 )
             })
             .when(!is_web, |d| {
-                d.child(div().flex().items_center().gap_1().h(px(20.)).child(label("Opacity:")).child(self.field(FieldId::Opacity, 44., cx)).child(label("%")))
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().flex().items_center().gap_1().h(px(20.)).child(label("Opacity:")).child(self.field(FieldId::Opacity, 36., cx)).child(label("%")))
+                        .child(self.combo(Combo::Blend, blend, 110., cx)),
+                )
+                .child(self.effects_column(cx))
             })
             .child(extra)
             .children(brush_size)
@@ -1435,6 +1498,8 @@ impl Render for Workspace {
                     .children(self.dock(cx)),
             )
             .children(self.size_dialog_view(cx))
+            .children(self.param_dialog_view(cx))
+            .children(self.effect_dialog_view(cx))
             .children(self.color_popup_view(cx))
             .children(self.combo_popup(cx))
     }

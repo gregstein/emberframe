@@ -412,6 +412,7 @@ mod tests {
             opacity: 1.0,
             visible: true,
             locked: false,
+            look: Default::default(),
         });
         page
     }

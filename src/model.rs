@@ -131,6 +131,257 @@ pub struct Stroke {
     pub width: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GradientKind {
+    #[default]
+    Linear,
+    Radial,
+}
+
+/// A two-color gradient that replaces the solid fill. The fill color is the start color.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gradient {
+    pub kind: GradientKind,
+    pub end: Color,
+    /// Direction of a linear gradient, in degrees clockwise from pointing right.
+    pub angle: f32,
+}
+
+/// How an object's pixels combine with what is under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl Blend {
+    pub const ALL: [Blend; 16] = [
+        Blend::Normal,
+        Blend::Multiply,
+        Blend::Screen,
+        Blend::Overlay,
+        Blend::Darken,
+        Blend::Lighten,
+        Blend::ColorDodge,
+        Blend::ColorBurn,
+        Blend::HardLight,
+        Blend::SoftLight,
+        Blend::Difference,
+        Blend::Exclusion,
+        Blend::Hue,
+        Blend::Saturation,
+        Blend::Color,
+        Blend::Luminosity,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Blend::Normal => "Normal",
+            Blend::Multiply => "Multiply",
+            Blend::Screen => "Screen",
+            Blend::Overlay => "Overlay",
+            Blend::Darken => "Darken",
+            Blend::Lighten => "Lighten",
+            Blend::ColorDodge => "Color Dodge",
+            Blend::ColorBurn => "Color Burn",
+            Blend::HardLight => "Hard Light",
+            Blend::SoftLight => "Soft Light",
+            Blend::Difference => "Difference",
+            Blend::Exclusion => "Exclusion",
+            Blend::Hue => "Hue",
+            Blend::Saturation => "Saturation",
+            Blend::Color => "Color",
+            Blend::Luminosity => "Luminosity",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Dash {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+impl Dash {
+    pub const ALL: [Dash; 3] = [Dash::Solid, Dash::Dashed, Dash::Dotted];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Dash::Solid => "Solid",
+            Dash::Dashed => "Dashed",
+            Dash::Dotted => "Dotted",
+        }
+    }
+
+    /// Dash and gap lengths for a stroke of `width`.
+    pub fn pattern(self, width: f32) -> Option<[f32; 2]> {
+        let w = width.max(1.0);
+        match self {
+            Dash::Solid => None,
+            Dash::Dashed => Some([w * 4.0, w * 2.5]),
+            Dash::Dotted => Some([w * 0.01, w * 2.0]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum EffectKind {
+    DropShadow,
+    InnerShadow,
+    Glow,
+    InnerGlow,
+    Bevel,
+    /// A bitmap filter applied live to the drawn object.
+    Adjust(Filter),
+}
+
+impl EffectKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            EffectKind::DropShadow => "Drop Shadow",
+            EffectKind::InnerShadow => "Inner Shadow",
+            EffectKind::Glow => "Glow",
+            EffectKind::InnerGlow => "Inner Glow",
+            EffectKind::Bevel => "Inner Bevel",
+            EffectKind::Adjust(filter) => filter.label(),
+        }
+    }
+
+    /// Whether the color, distance, angle and opacity settings mean anything.
+    pub fn uses_color(self) -> bool {
+        !matches!(self, EffectKind::Adjust(_))
+    }
+
+    pub fn uses_offset(self) -> bool {
+        matches!(self, EffectKind::DropShadow | EffectKind::InnerShadow | EffectKind::Bevel)
+    }
+}
+
+/// A live filter, applied every time the object is drawn and kept editable.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Effect {
+    pub kind: EffectKind,
+    pub enabled: bool,
+    pub color: Color,
+    pub distance: f32,
+    pub angle: f32,
+    /// Softness, in document pixels.
+    pub blur: f32,
+    pub opacity: f32,
+}
+
+impl Effect {
+    pub fn new(kind: EffectKind) -> Self {
+        let black = Color::BLACK;
+        let (color, distance, blur, opacity) = match kind {
+            EffectKind::DropShadow | EffectKind::InnerShadow => (black, 7.0, 4.0, 0.65),
+            EffectKind::Glow => (Color::rgb(0xff, 0xcc, 0x33), 0.0, 6.0, 0.75),
+            EffectKind::InnerGlow => (Color::rgb(0xff, 0xff, 0xcc), 0.0, 6.0, 0.75),
+            EffectKind::Bevel => (Color::WHITE, 3.0, 4.0, 0.7),
+            EffectKind::Adjust(Filter::GaussianBlur { radius }) => (black, 0.0, radius, 1.0),
+            EffectKind::Adjust(_) => (black, 0.0, 0.0, 1.0),
+        };
+        Self { kind, enabled: true, color, distance, angle: 315.0, blur, opacity }
+    }
+
+    /// How far the effect paints outside the object, in document pixels.
+    pub fn reach(&self) -> f32 {
+        match self.kind {
+            EffectKind::DropShadow => self.distance + self.blur * 2.0 + 1.0,
+            EffectKind::Glow => self.blur * 2.0 + 1.0,
+            EffectKind::Adjust(Filter::GaussianBlur { radius }) => radius * 2.0 + 1.0,
+            EffectKind::Adjust(Filter::MotionBlur { distance, .. }) => distance + 1.0,
+            _ => 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    /// Fraction of the free width placed before a line.
+    pub fn factor(self) -> f32 {
+        match self {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => 0.5,
+            TextAlign::Right => 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextStyle {
+    pub family: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub align: TextAlign,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self { family: crate::fonts::DEFAULT_FAMILY.to_string(), bold: false, italic: false, underline: false, align: TextAlign::Left }
+    }
+}
+
+/// Appearance settings beyond flat color: gradients, live filters, blending, dashes,
+/// curves and text styling. Everything defaults to "off", so old files load unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<Gradient>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<Effect>,
+    pub blend: Blend,
+    pub dash: Dash,
+    /// Softens the fill edge by this many pixels.
+    pub feather: f32,
+    /// Bezier control points of a path, one `[in, out]` pair per vertex, in document
+    /// coordinates. Empty means every segment is straight.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<[Vec2; 2]>,
+    pub text: TextStyle,
+    /// On a group: the top object clips everything below it.
+    pub masked: bool,
+}
+
+impl Look {
+    /// Whether drawing needs the full renderer rather than plain filled paths.
+    pub fn is_rich(&self) -> bool {
+        self.gradient.is_some()
+            || self.effects.iter().any(|e| e.enabled)
+            || self.blend != Blend::Normal
+            || self.dash != Dash::Solid
+            || self.feather > 0.0
+            || self.masked
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Shape {
     Rect { radius: f32 },
@@ -184,12 +435,18 @@ pub struct Object {
     pub opacity: f32,
     pub visible: bool,
     pub locked: bool,
+    #[serde(default)]
+    pub look: Look,
 }
 
 const ELLIPSE_SEGMENTS: usize = 96;
 const CORNER_SEGMENTS: usize = 12;
 
 impl Object {
+    pub fn is_text(&self) -> bool {
+        matches!(self.shape, Shape::Text { .. })
+    }
+
     pub fn is_closed(&self) -> bool {
         match self.shape {
             Shape::Rect { .. } | Shape::Ellipse | Shape::Image { .. } | Shape::Web { .. } | Shape::Instance { .. } | Shape::Group { .. } => true,
@@ -211,6 +468,7 @@ impl Object {
             opacity: 1.0,
             visible: true,
             locked: false,
+            look: Default::default(),
         }
     }
 
@@ -229,6 +487,7 @@ impl Object {
             opacity: 1.0,
             visible: true,
             locked: false,
+            look: Default::default(),
         }
     }
 
@@ -307,7 +566,12 @@ impl Object {
             return false;
         }
         let closed = self.is_closed();
+        if matches!(self.shape, Shape::Path { .. } | Shape::Line) && self.has_curves() {
+            self.shape = Shape::Path { closed };
+            return true;
+        }
         self.points = self.outline();
+        self.look.handles.clear();
         self.shape = Shape::Path { closed };
         true
     }
@@ -425,7 +689,13 @@ impl Object {
                     })
                     .collect()
             }
-            Shape::Line | Shape::Path { .. } => self.points.clone(),
+            Shape::Line | Shape::Path { .. } => {
+                if self.has_curves() {
+                    flatten_curves(&self.points, &self.look.handles, self.is_closed())
+                } else {
+                    self.points.clone()
+                }
+            }
             Shape::Auto { kind, a, b: second, count } => {
                 autoshape::outline(*kind, AutoParams { a: *a, b: *second, count: *count }, b)
             }
@@ -441,9 +711,70 @@ impl Object {
     pub fn translate(&mut self, dx: f32, dy: f32) {
         self.bounds.x += dx;
         self.bounds.y += dy;
-        for p in &mut self.points {
+        for p in self.points.iter_mut().chain(self.look.handles.iter_mut().flatten()) {
             p.x += dx;
             p.y += dy;
+        }
+    }
+
+    /// Whether this object, or anything inside it, needs the full renderer.
+    pub fn needs_raster(&self) -> bool {
+        self.look.is_rich() || (self.is_instance() && self.instance_parts().iter().any(Object::needs_raster))
+    }
+
+    /// Whether this object, or anything inside it, uses a blend mode.
+    pub fn uses_blend(&self) -> bool {
+        self.look.blend != Blend::Normal || (self.is_instance() && self.instance_parts().iter().any(Object::uses_blend))
+    }
+
+    /// A hash of everything that affects how the object looks.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash_into(&mut h);
+        h.finish()
+    }
+
+    fn hash_into(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let bits = |v: f32| v.to_bits();
+        self.id.hash(h);
+        [self.bounds.x, self.bounds.y, self.bounds.w, self.bounds.h, self.opacity].map(bits).hash(h);
+        self.points.iter().map(|p| (bits(p.x), bits(p.y))).collect::<Vec<_>>().hash(h);
+        self.fill.map(|c| (c.r, c.g, c.b, c.a)).hash(h);
+        self.stroke.map(|s| (s.color.r, s.color.g, s.color.b, s.color.a, bits(s.width))).hash(h);
+        self.visible.hash(h);
+        serde_json::to_string(&self.look).unwrap_or_default().hash(h);
+        match &self.shape {
+            Shape::Image { bitmap } => (Arc::as_ptr(bitmap) as usize).hash(h),
+            Shape::Instance { objects, .. } | Shape::Group { objects } => {
+                for part in objects.iter() {
+                    part.hash_into(h);
+                }
+            }
+            other => serde_json::to_string(other).unwrap_or_default().hash(h),
+        }
+    }
+
+    /// Whether the vertices carry Bezier handles that match them.
+    pub fn has_curves(&self) -> bool {
+        matches!(self.shape, Shape::Line | Shape::Path { .. })
+            && !self.look.handles.is_empty()
+            && self.look.handles.len() == self.points.len()
+    }
+
+    /// Replaces curved segments with straight ones that follow them closely.
+    pub fn bake_curves(&mut self) {
+        if self.has_curves() {
+            self.points = self.outline();
+        }
+        self.look.handles.clear();
+    }
+
+    /// Moves every vertex, and every handle, through `map`.
+    fn map_points(&mut self, map: impl Fn(Vec2) -> Vec2) {
+        for p in self.points.iter_mut().chain(self.look.handles.iter_mut().flatten()) {
+            *p = map(*p);
         }
     }
 
@@ -452,10 +783,7 @@ impl Object {
         let old = self.bounds;
         let sx = if old.w > 0.0 { target.w / old.w } else { 1.0 };
         let sy = if old.h > 0.0 { target.h / old.h } else { 1.0 };
-        for p in &mut self.points {
-            p.x = target.x + (p.x - old.x) * sx;
-            p.y = target.y + (p.y - old.y) * sy;
-        }
+        self.map_points(|p| v2(target.x + (p.x - old.x) * sx, target.y + (p.y - old.y) * sy));
         self.bounds = target;
     }
 
@@ -467,12 +795,24 @@ impl Object {
             bitmap.flip(horizontal);
         }
         let b = self.bounds;
-        for p in &mut self.points {
-            if horizontal {
-                p.x = b.x + b.right() - p.x;
-            } else {
-                p.y = b.y + b.bottom() - p.y;
-            }
+        self.map_points(|p| if horizontal { v2(b.x + b.right() - p.x, p.y) } else { v2(p.x, b.y + b.bottom() - p.y) });
+        if let Shape::Group { objects } = &mut self.shape {
+            let parts: Vec<Object> = objects
+                .iter()
+                .map(|part| {
+                    let mut part = part.clone();
+                    let pb = part.bounds;
+                    let mirrored = if horizontal {
+                        Rect { x: b.x + b.right() - pb.right(), ..pb }
+                    } else {
+                        Rect { y: b.y + b.bottom() - pb.bottom(), ..pb }
+                    };
+                    part.flip(horizontal);
+                    part.set_bounds(mirrored);
+                    part
+                })
+                .collect();
+            *objects = Arc::new(parts);
         }
     }
 
@@ -505,17 +845,55 @@ impl Object {
         let middle = turn(self.bounds.center());
         let (w, h) = (self.bounds.h, self.bounds.w);
         self.bounds = Rect { x: middle.x - w / 2.0, y: middle.y - h / 2.0, w, h };
-        for point in &mut self.points {
-            *point = turn(*point);
-        }
+        self.map_points(turn);
         true
     }
 
     /// Recomputes `bounds` from the vertices after a vertex edit.
     pub fn refit_to_points(&mut self) {
         if !self.points.is_empty() {
-            self.bounds = Rect::of_points(&self.points);
+            self.bounds = Rect::of_points(&self.outline());
         }
+    }
+
+    pub fn apply_homography(&mut self, h: &Homography) -> bool {
+        match &self.shape {
+            Shape::Text { .. } | Shape::Instance { .. } => return false,
+            Shape::Group { .. } => {
+                let mut parts = self.instance_parts();
+                if !parts.iter_mut().all(|part| part.apply_homography(h)) {
+                    return false;
+                }
+                self.bounds = parts.iter().map(|part| part.bounds).reduce(Rect::union).unwrap_or(self.bounds);
+                self.opacity = 1.0;
+                self.shape = Shape::Group { objects: Arc::new(parts) };
+                return true;
+            }
+            Shape::Web { .. } => {
+                let b = self.bounds;
+                let corners = [v2(b.x, b.y), v2(b.right(), b.y), v2(b.right(), b.bottom()), v2(b.x, b.bottom())].map(|p| h.apply(p));
+                self.bounds = Rect::of_points(&corners);
+                return true;
+            }
+            Shape::Image { bitmap } => {
+                let Some((resampled, bounds)) = warp_bitmap(bitmap, self.bounds, h) else { return false };
+                self.shape = Shape::Image { bitmap: Arc::new(resampled) };
+                self.bounds = bounds;
+                return true;
+            }
+            _ => {}
+        }
+        if !matches!(self.shape, Shape::Line | Shape::Path { .. }) {
+            self.to_path();
+        }
+        self.map_points(|p| h.apply(p));
+        self.refit_to_points();
+        true
+    }
+
+    /// Turns the object by `degrees` clockwise around `center`.
+    pub fn rotate(&mut self, degrees: f32, center: Vec2) -> bool {
+        self.apply_homography(&Homography::rotation(degrees, center))
     }
 
     pub fn hit(&self, p: Vec2, tolerance: f32) -> bool {
@@ -534,6 +912,154 @@ impl Object {
         let segments = if self.is_closed() { count } else { count.saturating_sub(1) };
         (0..segments).any(|i| dist_to_segment(p, outline[i], outline[(i + 1) % count]) <= reach)
     }
+}
+
+/// Steps used to draw one curved segment.
+const CURVE_STEPS: usize = 16;
+
+pub fn cubic_point(a: Vec2, b: Vec2, c: Vec2, d: Vec2, t: f32) -> Vec2 {
+    let u = 1.0 - t;
+    let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    v2(w0 * a.x + w1 * b.x + w2 * c.x + w3 * d.x, w0 * a.y + w1 * b.y + w2 * c.y + w3 * d.y)
+}
+
+/// Flattens a Bezier path, where `handles[i]` holds the in and out control points of
+/// vertex `i`. Segments whose handles sit on their vertices stay single straight lines.
+pub fn flatten_curves(points: &[Vec2], handles: &[[Vec2; 2]], closed: bool) -> Vec<Vec2> {
+    let count = points.len();
+    if count < 2 || handles.len() != count {
+        return points.to_vec();
+    }
+    let segments = if closed { count } else { count - 1 };
+    let mut out = vec![points[0]];
+    for i in 0..segments {
+        let j = (i + 1) % count;
+        let (a, b, c, d) = (points[i], handles[i][1], handles[j][0], points[j]);
+        let straight = b == a && c == d;
+        if !straight {
+            for step in 1..CURVE_STEPS {
+                out.push(cubic_point(a, b, c, d, step as f32 / CURVE_STEPS as f32));
+            }
+        }
+        if !(closed && j == 0) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// A projective map of the plane, which covers moves, scales, rotations, skews and
+/// four-corner distortions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Homography([f64; 9]);
+
+impl Homography {
+    pub fn apply(&self, p: Vec2) -> Vec2 {
+        let m = &self.0;
+        let (x, y) = (p.x as f64, p.y as f64);
+        let w = m[6] * x + m[7] * y + m[8];
+        let w = if w.abs() < 1e-9 { 1e-9 } else { w };
+        v2(((m[0] * x + m[1] * y + m[2]) / w) as f32, ((m[3] * x + m[4] * y + m[5]) / w) as f32)
+    }
+
+    pub fn rotation(degrees: f32, center: Vec2) -> Self {
+        let (s, c) = (degrees as f64).to_radians().sin_cos();
+        let (cx, cy) = (center.x as f64, center.y as f64);
+        Self([c, -s, cx - c * cx + s * cy, s, c, cy - s * cx - c * cy, 0.0, 0.0, 1.0])
+    }
+
+    pub fn scale(sx: f32, sy: f32, center: Vec2) -> Self {
+        let (sx, sy, cx, cy) = (sx as f64, sy as f64, center.x as f64, center.y as f64);
+        Self([sx, 0.0, cx - sx * cx, 0.0, sy, cy - sy * cy, 0.0, 0.0, 1.0])
+    }
+
+    pub fn then(&self, next: &Homography) -> Homography {
+        let (a, b) = (&next.0, &self.0);
+        let mut m = [0.0; 9];
+        for row in 0..3 {
+            for col in 0..3 {
+                m[row * 3 + col] = (0..3).map(|k| a[row * 3 + k] * b[k * 3 + col]).sum();
+            }
+        }
+        Homography(m)
+    }
+
+    /// Maps the unit square onto a quad.
+    fn from_unit(q: [Vec2; 4]) -> Option<Self> {
+        let [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] = q.map(|p| (p.x as f64, p.y as f64));
+        let (dx1, dx2, dx3) = (x1 - x2, x3 - x2, x0 - x1 + x2 - x3);
+        let (dy1, dy2, dy3) = (y1 - y2, y3 - y2, y0 - y1 + y2 - y3);
+        let (g, h) = if dx3.abs() < 1e-12 && dy3.abs() < 1e-12 {
+            (0.0, 0.0)
+        } else {
+            let det = dx1 * dy2 - dx2 * dy1;
+            if det.abs() < 1e-12 {
+                return None;
+            }
+            ((dx3 * dy2 - dx2 * dy3) / det, (dx1 * dy3 - dx3 * dy1) / det)
+        };
+        Some(Self([x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1.0]))
+    }
+
+    pub fn inverse(&self) -> Option<Self> {
+        let m = &self.0;
+        let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let i = 1.0 / det;
+        Some(Self([
+            (m[4] * m[8] - m[5] * m[7]) * i,
+            (m[2] * m[7] - m[1] * m[8]) * i,
+            (m[1] * m[5] - m[2] * m[4]) * i,
+            (m[5] * m[6] - m[3] * m[8]) * i,
+            (m[0] * m[8] - m[2] * m[6]) * i,
+            (m[2] * m[3] - m[0] * m[5]) * i,
+            (m[3] * m[7] - m[4] * m[6]) * i,
+            (m[1] * m[6] - m[0] * m[7]) * i,
+            (m[0] * m[4] - m[1] * m[3]) * i,
+        ]))
+    }
+
+    /// The map taking quad `from` onto quad `to`, corner by corner.
+    pub fn between(from: [Vec2; 4], to: [Vec2; 4]) -> Option<Self> {
+        let a = Self::from_unit(from)?.inverse()?;
+        let b = Self::from_unit(to)?;
+        Some(a.then(&b))
+    }
+}
+
+/// Resamples a bitmap drawn at `bounds` through `h`. Returns the new pixels and the
+/// document area they cover, keeping the bitmap's pixel density.
+fn warp_bitmap(bitmap: &Bitmap, bounds: Rect, h: &Homography) -> Option<(Bitmap, Rect)> {
+    let (bw, bh) = (bitmap.width() as f32, bitmap.height() as f32);
+    if bounds.w <= 0.0 || bounds.h <= 0.0 {
+        return None;
+    }
+    let corners = [v2(bounds.x, bounds.y), v2(bounds.right(), bounds.y), v2(bounds.right(), bounds.bottom()), v2(bounds.x, bounds.bottom())];
+    let mapped = corners.map(|p| h.apply(p));
+    let target = Rect::of_points(&mapped);
+    let (density_x, density_y) = (bw / bounds.w, bh / bounds.h);
+    let density = (density_x + density_y) / 2.0;
+    let width = ((target.w * density).round() as u32).clamp(1, crate::bitmap::MAX_DIMENSION);
+    let height = ((target.h * density).round() as u32).clamp(1, crate::bitmap::MAX_DIMENSION);
+    let inverse = h.inverse()?;
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    let (sx, sy) = (target.w / width as f32, target.h / height as f32);
+    for y in 0..height {
+        for x in 0..width {
+            let doc = v2(target.x + (x as f32 + 0.5) * sx, target.y + (y as f32 + 0.5) * sy);
+            let src = inverse.apply(doc);
+            let (px, py) = ((src.x - bounds.x) * density_x - 0.5, (src.y - bounds.y) * density_y - 0.5);
+            if px < -0.5 || py < -0.5 || px > bw - 0.5 || py > bh - 0.5 {
+                continue;
+            }
+            let sample = bitmap.sample_bilinear(px, py);
+            let at = (y as usize * width as usize + x as usize) * 4;
+            rgba[at..at + 4].copy_from_slice(&sample);
+        }
+    }
+    Some((Bitmap::from_rgba(width, height, rgba)?, target))
 }
 
 /// Joins holes or separate islands onto one outline with zero-width seams, so a single
@@ -762,7 +1288,7 @@ pub struct State {
 }
 
 impl State {
-    fn new(name: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>) -> Self {
         Self { name: name.into(), delay_ms: DEFAULT_STATE_DELAY, exported: true, objects: Vec::new() }
     }
 }
@@ -787,6 +1313,15 @@ pub struct Page {
     pub active_state: usize,
     #[serde(default)]
     pub export: ExportSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<Guide>,
+}
+
+/// A ruler guide: a vertical line at `x = at`, or a horizontal one at `y = at`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Guide {
+    pub vertical: bool,
+    pub at: f32,
 }
 
 impl Page {
@@ -801,6 +1336,7 @@ impl Page {
             states: default_states(),
             active_state: 0,
             export: ExportSettings::default(),
+            guides: Vec::new(),
         }
     }
 
@@ -910,7 +1446,7 @@ impl Page {
         self.layers.iter().flat_map(|l| l.objects.iter())
     }
 
-    fn objects_mut(&mut self) -> impl Iterator<Item = &mut Object> {
+    pub fn objects_mut(&mut self) -> impl Iterator<Item = &mut Object> {
         self.layers.iter_mut().flat_map(|l| l.objects.iter_mut())
     }
 
@@ -1208,7 +1744,7 @@ pub struct Editor {
     /// Changes whenever the document's content or the view of it changes.
     pub revision: u64,
     saved_doc: Document,
-    clipboard: Vec<Object>,
+    pub(crate) clipboard: Vec<Object>,
 }
 
 impl Editor {
@@ -1521,6 +2057,7 @@ impl Editor {
                     && (selection.is_empty() || selection.contains(&object.id));
                 let mut path = object.clone();
                 let pieces = if eligible && path.to_path() {
+                    path.bake_curves();
                     split_path(&path.points, path.is_closed(), a, b).filter(|pieces| !pieces.is_empty())
                 } else {
                     None
@@ -1550,6 +2087,7 @@ impl Editor {
         cut
     }
 
+    #[cfg(test)]
     pub fn has_selected_bitmap(&self) -> bool {
         self.selected().iter().any(|o| o.is_image())
     }
@@ -1696,6 +2234,7 @@ impl Editor {
             opacity: 1.0,
             visible: true,
             locked: false,
+            look: Default::default(),
         }
     }
 
@@ -1776,6 +2315,7 @@ impl Editor {
             opacity: 1.0,
             visible: true,
             locked: false,
+            look: Default::default(),
         };
         self.replace_selected(vec![group]);
         true
@@ -1973,6 +2513,7 @@ mod tests {
             opacity: 1.0,
             visible: true,
             locked: false,
+            look: Default::default(),
         }
     }
 

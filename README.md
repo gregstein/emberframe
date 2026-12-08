@@ -34,16 +34,19 @@
 
 Adobe stopped developing Fireworks in 2013, and many designers still miss how it mixed vector shapes, bitmap editing, states and web export in one window. Emberframe brings that way of working back as a native Rust app you can read, build and change.
 
-It is deliberately a look-alike: the same docked layout, tool groups, panels and light gray interface, under its own name and with every icon newly drawn. It contains no Adobe code or artwork.
+It is deliberately a look-alike: the same docked layout, tool groups, panels and light gray interface, under its own name and with its own icons: the tool icons come from the MIT-licensed [Phosphor](https://phosphoricons.com) set and the rest are drawn for this project. It contains no Adobe code or artwork.
 
 ## Features
 
 | Area | What you get |
 |---|---|
-| **27 tools** | Pointer, Subselection, Scale, Crop, Marquee, Lasso, Magic Wand, Brush, Pencil, Eraser, Blur, Rubber Stamp, Eyedropper, Paint Bucket, Line, Pen, Rectangle, Ellipse, Text, Freeform, Knife, Hotspot, Slice, Hide Slices, Show Slices, Hand, Zoom |
+| **29 tools** | Pointer, Subselection, Scale (with free rotation), Skew, Distort, Crop, Marquee, Lasso, Magic Wand, Brush, Pencil, Eraser, Blur, Rubber Stamp, Eyedropper, Paint Bucket, Line, Pen, Rectangle, Ellipse, Text, Freeform, Knife, Hotspot, Slice, Hide Slices, Show Slices, Hand, Zoom |
 | **23 panels** | Optimize, History, Align, Pages, States, Layers, Styles, Color Palette, Swatches, Path, Auto Shapes, Auto Shape Properties, Document Library, Common Library, Color Mixer, Info, URL, Find, Special Characters, Image Editing, Properties, Symbol Properties, Tools |
-| **Vector** | Auto Shapes, Union, Intersect, Punch, Crop, Join, Split, Simplify, Expand Stroke, Inset and Outset |
-| **Bitmap** | Paint, erase, clone, flood fill, pixel selections, Brighten, Darken, Grayscale, Invert, Blur and Sharpen |
+| **Vector** | Bezier curves from the Pen and Subselection tools, Auto Shapes, Union, Intersect, Punch, Crop, Join, Split, Simplify, Expand Stroke, Inset and Outset, masks, Numeric Transform, Snap To Pixel |
+| **Appearance** | Linear and radial gradients, dashed and dotted strokes, feathered edges, 16 blend modes, and live filters: Drop Shadow, Inner Shadow, Glow, Inner Glow, Inner Bevel and any color or blur filter |
+| **Text** | Installed fonts, bold, italic, underline, alignment, and Convert to Paths |
+| **Guides** | Ruler guides, grid snapping and smart guides while moving and drawing |
+| **Bitmap** | Paint, erase, clone, flood fill, pixel selections with feather, expand, contract, border, smooth and invert, moving selected pixels, and the Filters menu: Auto Levels, Brightness/Contrast, Hue/Saturation, Blur, Blur More, Gaussian Blur, Motion Blur, Add Noise, Sharpen, Sharpen More, Unsharp Mask, Find Edges, Convert to Alpha and more |
 | **Screens and animation** | Pages, layers, shared layers, states, onion skinning, symbols and a library |
 | **Export** | PNG 8, PNG 24, PNG 32, JPEG, GIF and animated GIF, with Preview, 2-Up and 4-Up comparison, slices and HTML image maps |
 | **Documents** | Native `.ember` files, opening and importing common image formats, Canvas Size, Image Size and Fit Canvas |
@@ -83,11 +86,10 @@ cargo test
 
 Emberframe is at version 0.1, so some things are still missing:
 
-- Free rotation, Skew and Distort. Rotate turns objects by 90 degrees and skips text and symbols.
-- Bezier curves. Pen paths use straight segments.
-- Masks, live effects in Styles, and moving selected pixels in place.
+- Rotating, skewing or distorting text and symbol instances. Convert text to paths, or break a symbol apart, first.
+- Effects inside saved Styles. Styles still hold fill, stroke and opacity.
 - Dragging Auto Shapes and library items onto the canvas. Click them to insert.
-- Printing, layer blend modes, and JPEG Selective quality and Smoothing, which appear greyed out.
+- Blend modes for whole layers, and JPEG Selective quality and Smoothing, which appear greyed out.
 - Layers inside Fireworks PNG files. Only the flat image is read.
 - macOS and Linux builds.
 

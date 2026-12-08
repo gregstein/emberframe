@@ -2,7 +2,7 @@
 
 use crate::bitmap::Filter;
 use crate::paths::PathOp;
-use crate::model::{Align, Arrange};
+use crate::model::{Align, Arrange, TextAlign, WebKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -10,6 +10,8 @@ pub enum Tool {
     Subselect,
     Crop,
     Scale,
+    Skew,
+    Distort,
     Eraser,
     Marquee,
     Lasso,
@@ -59,15 +61,17 @@ pub const TOOL_SECTIONS: &[(&str, &[ToolSlot])] = &[
         &[
             on("Pointer (V)", "pointer", Tool::Pointer),
             on("Subselection (A)", "subselect", Tool::Subselect),
-            on("Scale (Q)", "scale", Tool::Scale),
+            on("Scale (Q): drag outside the box to rotate", "scale", Tool::Scale),
+            on("Skew", "skew", Tool::Skew),
+            on("Distort", "distort", Tool::Distort),
             on("Crop (C)", "crop", Tool::Crop),
         ],
     ),
     (
         "Bitmap",
         &[
-            on("Marquee (M)", "marquee", Tool::Marquee),
-            on("Lasso (L)", "lasso", Tool::Lasso),
+            on("Marquee (M): drag inside the selection to move pixels", "marquee", Tool::Marquee),
+            on("Lasso (L): drag inside the selection to move pixels", "lasso", Tool::Lasso),
             on("Magic Wand (W)", "wand", Tool::Wand),
             on("Brush (B)", "brush", Tool::Brush),
             on("Pencil (Y)", "pencil", Tool::Pencil),
@@ -80,7 +84,7 @@ pub const TOOL_SECTIONS: &[(&str, &[ToolSlot])] = &[
         "Vector",
         &[
             on("Line (N)", "line", Tool::Line),
-            on("Pen (P)", "pen", Tool::Pen),
+            on("Pen (P): drag to pull out curve handles", "pen", Tool::Pen),
             on("Rectangle (R)", "rect", Tool::Rect),
             on("Ellipse (U)", "ellipse", Tool::Ellipse),
             on("Text (T)", "text", Tool::Text),
@@ -162,6 +166,130 @@ pub enum Cmd {
     LastState,
     PlayStates,
     Close,
+    Revert,
+    Print,
+    ImagePreview,
+    InsertWeb(WebKind),
+    InsertBitmap,
+    InsertState,
+    PasteAsMask,
+    PasteInside,
+    PasteAttributes,
+    Clone,
+    FitSelection,
+    ShowGuides,
+    LockGuides,
+    SnapGuides,
+    ClearGuides,
+    SnapGrid,
+    SmartGuides,
+    SelectSimilar,
+    SelectInverse,
+    TrimCanvas,
+    LockSelection,
+    UnlockAll,
+    FlattenSelection,
+    MergeDown,
+    FlattenLayers,
+    PathToMarquee,
+    SnapToPixel,
+    Rotate180,
+    UseTool(Tool),
+    GroupAsMask,
+    RemoveMask,
+    TextBold,
+    TextItalic,
+    TextUnderline,
+    TextAlign(TextAlign),
+    TextToPaths,
+    RepeatFilter,
+    Param(ParamAction),
+    DistributeToStates,
+    DistributeToLayers,
+}
+
+/// Commands that open the settings dialog before they run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamAction {
+    Feather,
+    Expand,
+    Contract,
+    Border,
+    Smooth,
+    NumericTransform,
+    GaussianBlur,
+    MotionBlur,
+    AddNoise,
+    UnsharpMask,
+    HueSaturation,
+    BrightnessContrast,
+    NewDocument,
+}
+
+/// One setting of a dialog: label, unit, default, minimum and maximum.
+pub type ParamSpec = (&'static str, &'static str, f32, f32, f32);
+
+impl ParamAction {
+    pub fn title(self) -> &'static str {
+        match self {
+            ParamAction::Feather => "Feather Selection",
+            ParamAction::Expand => "Expand Marquee",
+            ParamAction::Contract => "Contract Marquee",
+            ParamAction::Border => "Border Marquee",
+            ParamAction::Smooth => "Smooth Marquee",
+            ParamAction::NumericTransform => "Numeric Transform",
+            ParamAction::GaussianBlur => "Gaussian Blur",
+            ParamAction::MotionBlur => "Motion Blur",
+            ParamAction::AddNoise => "Add Noise",
+            ParamAction::UnsharpMask => "Unsharp Mask",
+            ParamAction::HueSaturation => "Hue/Saturation",
+            ParamAction::BrightnessContrast => "Brightness/Contrast",
+            ParamAction::NewDocument => "New Document",
+        }
+    }
+
+    pub fn params(self) -> &'static [ParamSpec] {
+        match self {
+            ParamAction::Feather => &[("Radius:", "pixels", 4.0, 0.0, 250.0)],
+            ParamAction::Expand => &[("Expand by:", "pixels", 4.0, 1.0, 250.0)],
+            ParamAction::Contract => &[("Contract by:", "pixels", 4.0, 1.0, 250.0)],
+            ParamAction::Border => &[("Width:", "pixels", 4.0, 1.0, 250.0)],
+            ParamAction::Smooth => &[("Radius:", "pixels", 4.0, 1.0, 100.0)],
+            ParamAction::NumericTransform => &[
+                ("Width:", "%", 100.0, 1.0, 10000.0),
+                ("Height:", "%", 100.0, 1.0, 10000.0),
+                ("Rotate:", "degrees", 0.0, -360.0, 360.0),
+            ],
+            ParamAction::GaussianBlur => &[("Radius:", "pixels", 3.0, 0.1, 250.0)],
+            ParamAction::MotionBlur => &[("Angle:", "degrees", 0.0, -360.0, 360.0), ("Distance:", "pixels", 10.0, 1.0, 500.0)],
+            ParamAction::AddNoise => &[("Amount:", "%", 20.0, 1.0, 400.0)],
+            ParamAction::UnsharpMask => &[
+                ("Amount:", "%", 50.0, 1.0, 500.0),
+                ("Radius:", "pixels", 2.0, 0.1, 250.0),
+                ("Threshold:", "levels", 0.0, 0.0, 255.0),
+            ],
+            ParamAction::HueSaturation => &[
+                ("Hue:", "", 0.0, -180.0, 180.0),
+                ("Saturation:", "", 0.0, -100.0, 100.0),
+                ("Lightness:", "", 0.0, -100.0, 100.0),
+            ],
+            ParamAction::BrightnessContrast => &[("Brightness:", "", 0.0, -100.0, 100.0), ("Contrast:", "", 0.0, -100.0, 100.0)],
+            ParamAction::NewDocument => &[("Width:", "pixels", 660.0, 1.0, 16000.0), ("Height:", "pixels", 500.0, 1.0, 16000.0)],
+        }
+    }
+
+    /// The filter these settings describe, for the filter dialogs.
+    pub fn filter(self, v: [f32; 3]) -> Option<Filter> {
+        Some(match self {
+            ParamAction::GaussianBlur => Filter::GaussianBlur { radius: v[0] },
+            ParamAction::MotionBlur => Filter::MotionBlur { angle: v[0], distance: v[1] },
+            ParamAction::AddNoise => Filter::AddNoise { amount: v[0] },
+            ParamAction::UnsharpMask => Filter::UnsharpMask { amount: v[0], radius: v[1], threshold: v[2] },
+            ParamAction::HueSaturation => Filter::HueSaturation { hue: v[0], saturation: v[1], lightness: v[2] },
+            ParamAction::BrightnessContrast => Filter::BrightnessContrast { brightness: v[0], contrast: v[1] },
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,30 +404,24 @@ const fn cmd(label: &'static str, keys: &'static str, c: Cmd) -> Entry {
     Item(label, keys, Some(c))
 }
 
-const fn na(label: &'static str) -> Entry {
-    Item(label, "", None)
-}
 
 pub const MENUS: &[(&str, &[Entry])] = &[
     (
         "File",
         &[
-            cmd("New", "Ctrl+N", Cmd::New),
-            na("New from Template..."),
+            cmd("New...", "Ctrl+N", Cmd::New),
             cmd("Open...", "Ctrl+O", Cmd::Open),
+            cmd("Close", "Ctrl+W", Cmd::Close),
             Sep,
             cmd("Save", "Ctrl+S", Cmd::Save),
             cmd("Save As...", "Ctrl+Shift+S", Cmd::SaveAs),
-            na("Revert"),
+            cmd("Revert", "", Cmd::Revert),
             Sep,
             cmd("Import...", "Ctrl+R", Cmd::Import),
             cmd("Export...", "Ctrl+Shift+R", Cmd::Export),
-            na("Image Preview..."),
+            cmd("Image Preview...", "", Cmd::ImagePreview),
             Sep,
-            na("Batch Process..."),
-            Sep,
-            na("Page Setup..."),
-            na("Print..."),
+            cmd("Print...", "Ctrl+P", Cmd::Print),
             Sep,
             cmd("Exit", "Alt+F4", Cmd::Exit),
         ],
@@ -313,16 +435,15 @@ pub const MENUS: &[(&str, &[Entry])] = &[
             Sub(
                 "Insert",
                 &[
-                    na("New Button..."),
-                    na("New Symbol..."),
+                    cmd("New Symbol...", "F8", Cmd::ConvertToSymbol),
                     Sep,
-                    na("Hotspot"),
-                    na("Rectangular Slice"),
+                    cmd("Hotspot", "Ctrl+Shift+H", Cmd::InsertWeb(WebKind::Hotspot)),
+                    cmd("Rectangular Slice", "Alt+Shift+U", Cmd::InsertWeb(WebKind::Slice)),
                     Sep,
-                    na("Empty Bitmap"),
+                    cmd("Empty Bitmap", "", Cmd::InsertBitmap),
                     Sep,
                     cmd("Layer", "", Cmd::AddLayer),
-                    na("State"),
+                    cmd("State", "", Cmd::InsertState),
                     cmd("Page", "", Cmd::AddPage),
                 ],
             ),
@@ -333,15 +454,12 @@ pub const MENUS: &[(&str, &[Entry])] = &[
             cmd("Paste", "Ctrl+V", Cmd::Paste),
             cmd("Clear", "Delete", Cmd::Clear),
             Sep,
-            na("Paste as Mask"),
-            na("Paste Inside"),
-            na("Paste Attributes"),
+            cmd("Paste as Mask", "", Cmd::PasteAsMask),
+            cmd("Paste Inside", "Ctrl+Shift+V", Cmd::PasteInside),
+            cmd("Paste Attributes", "Ctrl+Alt+Shift+V", Cmd::PasteAttributes),
             Sep,
             cmd("Duplicate", "Ctrl+Alt+D", Cmd::Duplicate),
-            na("Clone"),
-            Sep,
-            na("Preferences..."),
-            na("Keyboard Shortcuts..."),
+            cmd("Clone", "Ctrl+Shift+D", Cmd::Clone),
         ],
     ),
     (
@@ -369,14 +487,27 @@ pub const MENUS: &[(&str, &[Entry])] = &[
                 ],
             ),
             Sep,
-            na("Fit Selection"),
+            cmd("Fit Selection", "Ctrl+Alt+0", Cmd::FitSelection),
             cmd("Fit All", "Ctrl+0", Cmd::FitAll),
             Sep,
             cmd("Rulers", "Ctrl+Alt+R", Cmd::Rulers),
-            cmd("Show Grid", "Ctrl+Alt+G", Cmd::Grid),
-            na("Guides"),
-            na("Smart Guides"),
-            na("Slice Guides"),
+            Sub(
+                "Grid",
+                &[cmd("Show Grid", "Ctrl+Alt+G", Cmd::Grid), cmd("Snap to Grid", "Ctrl+Alt+Shift+G", Cmd::SnapGrid)],
+            ),
+            Sub(
+                "Guides",
+                &[
+                    cmd("Show Guides", "Ctrl+;", Cmd::ShowGuides),
+                    cmd("Lock Guides", "Ctrl+Alt+;", Cmd::LockGuides),
+                    cmd("Snap to Guides", "Ctrl+Shift+;", Cmd::SnapGuides),
+                    Sep,
+                    cmd("Clear Guides", "", Cmd::ClearGuides),
+                ],
+            ),
+            cmd("Smart Guides", "", Cmd::SmartGuides),
+            Sep,
+            cmd("Slice Guides", "", Cmd::ShowWeb(true)),
         ],
     ),
     (
@@ -384,17 +515,15 @@ pub const MENUS: &[(&str, &[Entry])] = &[
         &[
             cmd("Select All", "Ctrl+A", Cmd::SelectAll),
             cmd("Deselect", "Ctrl+D", Cmd::Deselect),
-            na("Superselect"),
-            na("Subselect"),
             Sep,
-            na("Select Similar"),
-            na("Select Inverse"),
-            na("Feather..."),
+            cmd("Select Similar", "", Cmd::SelectSimilar),
+            cmd("Select Inverse", "Ctrl+Shift+I", Cmd::SelectInverse),
+            cmd("Feather...", "", Cmd::Param(ParamAction::Feather)),
             Sep,
-            na("Expand Marquee..."),
-            na("Contract Marquee..."),
-            na("Border Marquee..."),
-            na("Smooth Marquee..."),
+            cmd("Expand Marquee...", "", Cmd::Param(ParamAction::Expand)),
+            cmd("Contract Marquee...", "", Cmd::Param(ParamAction::Contract)),
+            cmd("Border Marquee...", "", Cmd::Param(ParamAction::Border)),
+            cmd("Smooth Marquee...", "", Cmd::Param(ParamAction::Smooth)),
         ],
     ),
     (
@@ -405,29 +534,45 @@ pub const MENUS: &[(&str, &[Entry])] = &[
                 &[
                     cmd("Image Size...", "", Cmd::ImageSize),
                     cmd("Canvas Size...", "", Cmd::CanvasSize),
-                    na("Trim Canvas"),
-                    cmd("Fit Canvas", "", Cmd::FitCanvas),
+                    Sep,
+                    cmd("Trim Canvas", "Ctrl+Alt+T", Cmd::TrimCanvas),
+                    cmd("Fit Canvas", "Ctrl+Alt+F", Cmd::FitCanvas),
                 ],
             ),
-            na("Animation"),
+            Sub("Animation", &[cmd("Distribute to States", "", Cmd::DistributeToStates), cmd("Play", "", Cmd::PlayStates)]),
             Sub(
                 "Symbol",
                 &[cmd("Convert to Symbol", "F8", Cmd::ConvertToSymbol), cmd("Break Apart", "Ctrl+B", Cmd::BreakApart)],
             ),
-            na("Mask"),
+            Sub(
+                "Mask",
+                &[
+                    cmd("Paste as Mask", "", Cmd::PasteAsMask),
+                    cmd("Paste Inside", "", Cmd::PasteInside),
+                    cmd("Group as Mask", "", Cmd::GroupAsMask),
+                    Sep,
+                    cmd("Delete Mask", "", Cmd::RemoveMask),
+                ],
+            ),
             Sep,
-            na("Flatten Selection"),
-            na("Merge Down"),
-            na("Flatten Layers"),
+            cmd("Lock Selection", "Ctrl+Alt+L", Cmd::LockSelection),
+            cmd("Unlock All", "Ctrl+Alt+Shift+L", Cmd::UnlockAll),
+            cmd("Flatten Selection", "Ctrl+Alt+Shift+Z", Cmd::FlattenSelection),
+            cmd("Merge Down", "Ctrl+E", Cmd::MergeDown),
+            cmd("Flatten Layers", "", Cmd::FlattenLayers),
             Sep,
             Sub(
                 "Transform",
                 &[
-                    na("Free Transform"),
-                    na("Numeric Transform..."),
+                    cmd("Free Transform", "Ctrl+T", Cmd::UseTool(Tool::Scale)),
+                    cmd("Scale", "", Cmd::UseTool(Tool::Scale)),
+                    cmd("Skew", "", Cmd::UseTool(Tool::Skew)),
+                    cmd("Distort", "", Cmd::UseTool(Tool::Distort)),
+                    cmd("Numeric Transform...", "Ctrl+Shift+T", Cmd::Param(ParamAction::NumericTransform)),
                     Sep,
-                    cmd("Rotate 90 CW", "", Cmd::Rotate { clockwise: true }),
-                    cmd("Rotate 90 CCW", "", Cmd::Rotate { clockwise: false }),
+                    cmd("Rotate 180", "", Cmd::Rotate180),
+                    cmd("Rotate 90 CW", "Ctrl+Shift+9", Cmd::Rotate { clockwise: true }),
+                    cmd("Rotate 90 CCW", "Ctrl+Shift+7", Cmd::Rotate { clockwise: false }),
                     Sep,
                     cmd("Flip Horizontal", "", Cmd::FlipH),
                     cmd("Flip Vertical", "", Cmd::FlipV),
@@ -455,6 +600,7 @@ pub const MENUS: &[(&str, &[Entry])] = &[
                 ],
             ),
             Sep,
+            cmd("Convert Path to Marquee", "", Cmd::PathToMarquee),
             Sub(
                 "Combine Paths",
                 &[
@@ -475,30 +621,81 @@ pub const MENUS: &[(&str, &[Entry])] = &[
                     cmd("Outset", "", Cmd::PathOp(PathOp::Outset)),
                 ],
             ),
+            cmd("Snap To Pixel", "Ctrl+K", Cmd::SnapToPixel),
             Sep,
             cmd("Group", "Ctrl+G", Cmd::Group),
             cmd("Ungroup", "Ctrl+Shift+G", Cmd::Ungroup),
         ],
     ),
-    ("Text", &[na("Font"), na("Size"), na("Style"), na("Align"), Sep, na("Attach to Path"), na("Convert to Paths"), Sep, na("Check Spelling...")]),
-    ("Commands", &[na("Manage Saved Commands..."), na("Run Script...")]),
+    (
+        "Text",
+        &[
+            Sub(
+                "Style",
+                &[
+                    cmd("Bold", "Ctrl+Shift+B", Cmd::TextBold),
+                    cmd("Italic", "", Cmd::TextItalic),
+                    cmd("Underline", "Ctrl+Shift+U", Cmd::TextUnderline),
+                ],
+            ),
+            Sub(
+                "Align",
+                &[
+                    cmd("Left", "", Cmd::TextAlign(TextAlign::Left)),
+                    cmd("Centered", "", Cmd::TextAlign(TextAlign::Center)),
+                    cmd("Right", "", Cmd::TextAlign(TextAlign::Right)),
+                ],
+            ),
+            Sep,
+            cmd("Convert to Paths", "Ctrl+Shift+P", Cmd::TextToPaths),
+        ],
+    ),
+    (
+        "Commands",
+        &[
+            Sub(
+                "Document",
+                &[cmd("Distribute to Layers", "", Cmd::DistributeToLayers), cmd("Distribute to States", "", Cmd::DistributeToStates)],
+            ),
+            Sub("Selection", &[cmd("Lock Selection", "", Cmd::LockSelection), cmd("Unlock All", "", Cmd::UnlockAll)]),
+        ],
+    ),
     (
         "Filters",
         &[
-            na("Repeat Filter"),
+            cmd("Repeat Filter", "Ctrl+Alt+Shift+X", Cmd::RepeatFilter),
             Sep,
             Sub(
                 "Adjust Color",
                 &[
+                    cmd("Auto Levels", "", Cmd::Filter(Filter::AutoLevels)),
+                    cmd("Brightness/Contrast...", "", Cmd::Param(ParamAction::BrightnessContrast)),
+                    cmd("Hue/Saturation...", "", Cmd::Param(ParamAction::HueSaturation)),
+                    Sep,
                     cmd("Brighten", "", Cmd::Filter(Filter::Brighten)),
                     cmd("Darken", "", Cmd::Filter(Filter::Darken)),
                     cmd("Grayscale", "", Cmd::Filter(Filter::Grayscale)),
-                    cmd("Invert", "", Cmd::Filter(Filter::Invert)),
+                    cmd("Invert", "Ctrl+Alt+Shift+I", Cmd::Filter(Filter::Invert)),
                 ],
             ),
             Sub(
-                "Blur and Sharpen",
-                &[cmd("Gaussian Blur", "", Cmd::Filter(Filter::Blur)), cmd("Sharpen", "", Cmd::Filter(Filter::Sharpen))],
+                "Blur",
+                &[
+                    cmd("Blur", "", Cmd::Filter(Filter::Blur)),
+                    cmd("Blur More", "", Cmd::Filter(Filter::BlurMore)),
+                    cmd("Gaussian Blur...", "", Cmd::Param(ParamAction::GaussianBlur)),
+                    cmd("Motion Blur...", "", Cmd::Param(ParamAction::MotionBlur)),
+                ],
+            ),
+            Sub("Noise", &[cmd("Add Noise...", "", Cmd::Param(ParamAction::AddNoise))]),
+            Sub("Other", &[cmd("Convert to Alpha", "", Cmd::Filter(Filter::ConvertToAlpha)), cmd("Find Edges", "", Cmd::Filter(Filter::FindEdges))]),
+            Sub(
+                "Sharpen",
+                &[
+                    cmd("Sharpen", "", Cmd::Filter(Filter::Sharpen)),
+                    cmd("Sharpen More", "", Cmd::Filter(Filter::SharpenMore)),
+                    cmd("Unsharp Mask...", "", Cmd::Param(ParamAction::UnsharpMask)),
+                ],
             ),
         ],
     ),

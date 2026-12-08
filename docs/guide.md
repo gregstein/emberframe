@@ -16,11 +16,27 @@ Marquee (M), Lasso (L) and Magic Wand (W) select pixels on a bitmap. Hold Shift 
 
 Rubber Stamp (S): Alt+click to set the source, then drag to clone from it.
 
+Drag inside a pixel selection with Marquee or Lasso to move those pixels. The Select menu feathers, expands, contracts, borders, smooths and inverts the selection, and Modify > Convert Path to Marquee turns selected paths into a selection on the bitmap below.
+
 ## Reshaping vectors
 
-Scale (Q) resizes everything selected from its handles. Corners keep proportions unless you hold Shift.
+Scale (Q) resizes everything selected from its handles. Corners keep proportions unless you hold Shift. Drag just outside the selection box to rotate it; Shift steps by 15 degrees. Skew slides a side, or spreads two corners apart, and Distort moves each corner freely. Modify > Transform > Numeric Transform scales and rotates by exact amounts.
+
+Pen (P): click for a corner point, or drag to pull out curve handles. With Subselection (A), drag a vertex or one of its handles; Alt+drag a handle to break the pair, or Alt+drag a plain vertex to curve it.
+
+Text > Convert to Paths turns text into editable outlines. Modify > Mask > Group as Mask clips the objects below with the top one, and Paste as Mask or Paste Inside does the same with the clipboard.
 
 Freeform (O) pulls a path or shape near the pointer, and Knife (Y, press again from Pencil) cuts selected vectors along a dragged line. With nothing selected, Knife cuts every vector it crosses. Both turn rectangles and ellipses into paths.
+
+## Appearance and filters
+
+In Properties, the Fill menu switches between solid, linear and radial gradients, with the end color and angle beside it. The Stroke menu picks solid, dashed or dotted lines, Edge feathers the fill, and the blend menu sets how an object mixes with what is below it.
+
+The + button next to Filters adds a live effect such as Drop Shadow, Glow or Inner Bevel. Click an effect's name to change its color, distance, angle and softness, or untick it to hide it. On vector objects, the Filters menu adds live effects as well; on bitmaps and pixel selections it changes the pixels. Filters > Repeat Filter runs the last one again.
+
+## Guides and snapping
+
+Drag from a ruler to add a guide, and drag a guide off the page to remove it. View > Guides shows, locks and snaps to guides, and View > Grid > Snap to Grid snaps to the grid. Smart guides show magenta lines when a moved or drawn object lines up with another object or the page.
 
 ## Web areas
 

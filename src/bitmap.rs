@@ -17,7 +17,7 @@ pub const FILL_TOLERANCE: u8 = 32;
 const BRIGHTNESS_STEP: i32 = 25;
 const BLUR_SIGMA: f32 = 2.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Filter {
     Invert,
     Grayscale,
@@ -25,6 +25,17 @@ pub enum Filter {
     Darken,
     Blur,
     Sharpen,
+    BlurMore,
+    SharpenMore,
+    AutoLevels,
+    FindEdges,
+    ConvertToAlpha,
+    GaussianBlur { radius: f32 },
+    MotionBlur { angle: f32, distance: f32 },
+    AddNoise { amount: f32 },
+    UnsharpMask { amount: f32, radius: f32, threshold: f32 },
+    HueSaturation { hue: f32, saturation: f32, lightness: f32 },
+    BrightnessContrast { brightness: f32, contrast: f32 },
 }
 
 impl Filter {
@@ -36,6 +47,17 @@ impl Filter {
             Filter::Darken => "Darken",
             Filter::Blur => "Blur",
             Filter::Sharpen => "Sharpen",
+            Filter::BlurMore => "Blur More",
+            Filter::SharpenMore => "Sharpen More",
+            Filter::AutoLevels => "Auto Levels",
+            Filter::FindEdges => "Find Edges",
+            Filter::ConvertToAlpha => "Convert to Alpha",
+            Filter::GaussianBlur { .. } => "Gaussian Blur",
+            Filter::MotionBlur { .. } => "Motion Blur",
+            Filter::AddNoise { .. } => "Add Noise",
+            Filter::UnsharpMask { .. } => "Unsharp Mask",
+            Filter::HueSaturation { .. } => "Hue/Saturation",
+            Filter::BrightnessContrast { .. } => "Brightness/Contrast",
         }
     }
 }
@@ -48,16 +70,109 @@ pub enum MaskMode {
 }
 
 /// A pixel selection, one cell per bitmap pixel.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Mask {
     width: u32,
     height: u32,
     cells: Vec<bool>,
+    /// Softens the selection edge by this many pixels when it is applied.
+    pub feather: f32,
+}
+
+/// Blurs a grid of values in place with three box passes, close to a Gaussian.
+pub fn blur_plane(values: &mut [f32], width: usize, height: usize, radius: f32) {
+    let r = radius.round() as usize;
+    if r == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let mut scratch = vec![0.0f32; values.len()];
+    for _ in 0..3 {
+        box_pass(values, &mut scratch, width, height, r, true);
+        box_pass(&scratch, values, width, height, r, false);
+    }
+}
+
+fn box_pass(src: &[f32], dst: &mut [f32], width: usize, height: usize, r: usize, horizontal: bool) {
+    let (lines, length) = if horizontal { (height, width) } else { (width, height) };
+    let at = |line: usize, i: usize| if horizontal { line * width + i } else { i * width + line };
+    let span = (2 * r + 1) as f32;
+    for line in 0..lines {
+        let get = |i: isize| src[at(line, i.clamp(0, length as isize - 1) as usize)];
+        let mut sum: f32 = (-(r as isize)..=r as isize).map(get).sum();
+        for i in 0..length {
+            dst[at(line, i)] = sum / span;
+            sum += get(i as isize + r as isize + 1) - get(i as isize - r as isize);
+        }
+    }
 }
 
 impl Mask {
     pub fn empty(width: u32, height: u32) -> Self {
-        Self { width, height, cells: vec![false; width as usize * height as usize] }
+        Self { width, height, cells: vec![false; width as usize * height as usize], feather: 0.0 }
+    }
+
+    /// How strongly each pixel is selected, from 0 to 1, with feathering applied.
+    pub fn weights(&self) -> Vec<f32> {
+        let mut values: Vec<f32> = self.cells.iter().map(|c| if *c { 1.0 } else { 0.0 }).collect();
+        if self.feather > 0.0 {
+            blur_plane(&mut values, self.width as usize, self.height as usize, self.feather / 2.0);
+        }
+        values
+    }
+
+    pub fn invert(&mut self) {
+        for cell in &mut self.cells {
+            *cell = !*cell;
+        }
+    }
+
+    /// Grows (`by > 0`) or shrinks (`by < 0`) the selection by whole pixels.
+    pub fn grow(&mut self, by: i32) {
+        if by == 0 {
+            return;
+        }
+        let r = by.unsigned_abs() as f32;
+        let mut values: Vec<f32> = self.cells.iter().map(|c| if *c { 1.0 } else { 0.0 }).collect();
+        // A round box blur followed by a threshold acts as a dilation or erosion.
+        blur_plane_once(&mut values, self.width as usize, self.height as usize, r as usize);
+        let span = (2.0 * r + 1.0) * (2.0 * r + 1.0);
+        for (cell, v) in self.cells.iter_mut().zip(values) {
+            *cell = if by > 0 { v * span > 0.5 } else { v > 1.0 - 0.5 / span };
+        }
+    }
+
+    /// Keeps a band `width` pixels wide around the selection edge.
+    pub fn border(&mut self, width: u32) {
+        let mut outer = self.clone();
+        outer.grow((width / 2).max(1) as i32);
+        let mut inner = self.clone();
+        inner.grow(-(((width + 1) / 2).max(1) as i32));
+        for ((cell, o), i) in self.cells.iter_mut().zip(&outer.cells).zip(&inner.cells) {
+            *cell = *o && !*i;
+        }
+    }
+
+    /// Rounds off corners and removes specks smaller than `radius`.
+    pub fn smooth(&mut self, radius: u32) {
+        let mut values: Vec<f32> = self.cells.iter().map(|c| if *c { 1.0 } else { 0.0 }).collect();
+        blur_plane(&mut values, self.width as usize, self.height as usize, radius as f32);
+        for (cell, v) in self.cells.iter_mut().zip(values) {
+            *cell = v >= 0.5;
+        }
+    }
+
+    /// The same selection moved by whole pixels; cells pushed off the edge are lost.
+    pub fn shifted(&self, dx: i64, dy: i64) -> Mask {
+        let mut out = Mask::empty(self.width, self.height);
+        out.feather = self.feather;
+        for y in 0..self.height as i64 {
+            for x in 0..self.width as i64 {
+                if self.get(x - dx, y - dy) {
+                    out.cells[(y * self.width as i64 + x) as usize] = true;
+                }
+            }
+        }
+        out
     }
 
     /// Selects the pixels between two corners, clamped to the image.
@@ -401,6 +516,14 @@ impl Bitmap {
         if !mask.fits(self) || before.rgba.len() != self.rgba.len() {
             return;
         }
+        if mask.feather > 0.0 {
+            for ((px, old), w) in self.rgba.chunks_exact_mut(4).zip(before.rgba.chunks_exact(4)).zip(mask.weights()) {
+                let new: [u8; 4] = [px[0], px[1], px[2], px[3]];
+                px.copy_from_slice(old);
+                mix(px, &new, w);
+            }
+            return;
+        }
         let cells = self.rgba.chunks_exact_mut(4).zip(before.rgba.chunks_exact(4)).zip(&mask.cells);
         for ((px, old), _) in cells.filter(|(_, set)| !**set) {
             px.copy_from_slice(old);
@@ -410,8 +533,11 @@ impl Bitmap {
     /// Makes the selected pixels fully transparent.
     pub fn clear(&mut self, mask: &Mask) {
         if mask.fits(self) {
-            for (px, _) in self.rgba.chunks_exact_mut(4).zip(&mask.cells).filter(|(_, set)| **set) {
-                px.fill(0);
+            for (px, w) in self.rgba.chunks_exact_mut(4).zip(mask.weights()) {
+                px[3] = (px[3] as f32 * (1.0 - w)).round() as u8;
+                if px[3] == 0 {
+                    px.fill(0);
+                }
             }
         }
     }
@@ -422,12 +548,15 @@ impl Bitmap {
             return None;
         }
         let (left, top, w, h) = mask.bounds()?;
+        let weights = mask.weights();
         let mut rgba = vec![0; w as usize * h as usize * 4];
         for (n, px) in rgba.chunks_exact_mut(4).enumerate() {
             let (x, y) = (left + n as u32 % w, top + n as u32 / w);
-            if mask.is_set(x, y) {
+            let weight = weights[y as usize * self.width as usize + x as usize];
+            if weight > 0.0 {
                 let i = self.index(x, y);
                 px.copy_from_slice(&self.rgba[i..i + 4]);
+                px[3] = (px[3] as f32 * weight).round() as u8;
             }
         }
         Some((Bitmap::from_rgba(w, h, rgba)?, left, top))
@@ -471,6 +600,48 @@ impl Bitmap {
         std::mem::swap(&mut self.width, &mut self.height);
     }
 
+    /// Samples between pixels; coordinates are pixel centers minus one half.
+    pub fn sample_bilinear(&self, x: f32, y: f32) -> [u8; 4] {
+        let (w, h) = (self.width as i64, self.height as i64);
+        let (x0, y0) = (x.floor() as i64, y.floor() as i64);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let mut acc = [0.0f32; 4];
+        let mut alpha_total = 0.0;
+        for (dx, dy, weight) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
+            let (sx, sy) = ((x0 + dx).clamp(0, w - 1), (y0 + dy).clamp(0, h - 1));
+            let i = self.index(sx as u32, sy as u32);
+            let a = self.rgba[i + 3] as f32 / 255.0 * weight;
+            for c in 0..3 {
+                acc[c] += self.rgba[i + c] as f32 * a;
+            }
+            alpha_total += a;
+        }
+        if alpha_total <= 0.0 {
+            return [0; 4];
+        }
+        [
+            (acc[0] / alpha_total).round() as u8,
+            (acc[1] / alpha_total).round() as u8,
+            (acc[2] / alpha_total).round() as u8,
+            (alpha_total * 255.0).round().min(255.0) as u8,
+        ]
+    }
+
+    /// Draws `top` over these pixels with its top-left corner at `x`, `y`.
+    pub fn paste_over(&mut self, top: &Bitmap, x: i64, y: i64) {
+        for ty in 0..top.height as i64 {
+            for tx in 0..top.width as i64 {
+                let (dx, dy) = (x + tx, y + ty);
+                if dx < 0 || dy < 0 || dx >= self.width as i64 || dy >= self.height as i64 {
+                    continue;
+                }
+                let src = top.pixel(tx as u32, ty as u32).unwrap_or_default();
+                let i = self.index(dx as u32, dy as u32);
+                over(&mut self.rgba[i..i + 4], &src);
+            }
+        }
+    }
+
     pub fn apply_filter(&mut self, filter: Filter) {
         match filter {
             Filter::Invert => self.map_rgb(|c| 255 - c),
@@ -484,6 +655,124 @@ impl Bitmap {
             }
             Filter::Blur => self.rgba = image::imageops::blur(&self.to_image(), BLUR_SIGMA).into_raw(),
             Filter::Sharpen => self.rgba = image::imageops::unsharpen(&self.to_image(), 1.5, 4).into_raw(),
+            Filter::BlurMore => self.rgba = image::imageops::blur(&self.to_image(), BLUR_SIGMA * 2.0).into_raw(),
+            Filter::SharpenMore => self.rgba = image::imageops::unsharpen(&self.to_image(), 2.5, 2).into_raw(),
+            Filter::GaussianBlur { radius } => {
+                if radius > 0.0 {
+                    self.rgba = image::imageops::blur(&self.to_image(), radius / 2.0).into_raw();
+                }
+            }
+            Filter::UnsharpMask { amount, radius, threshold } => {
+                let blurred = image::imageops::blur(&self.to_image(), radius.max(0.1) / 2.0).into_raw();
+                let strength = amount / 100.0;
+                for (px, soft) in self.rgba.chunks_exact_mut(4).zip(blurred.chunks_exact(4)) {
+                    for c in 0..3 {
+                        let diff = px[c] as f32 - soft[c] as f32;
+                        if diff.abs() >= threshold {
+                            px[c] = (px[c] as f32 + diff * strength).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            Filter::MotionBlur { angle, distance } => self.motion_blur(angle, distance),
+            Filter::AddNoise { amount } => {
+                let mut seed: u32 = 0x9e37_79b9;
+                let spread = amount.clamp(0.0, 400.0) / 100.0 * 127.0;
+                for px in self.rgba.chunks_exact_mut(4) {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let noise = (seed as f32 / u32::MAX as f32 - 0.5) * 2.0 * spread;
+                    for c in &mut px[..3] {
+                        *c = (*c as f32 + noise).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            Filter::HueSaturation { hue, saturation, lightness } => {
+                for px in self.rgba.chunks_exact_mut(4) {
+                    let (h, s, l) = rgb_to_hsl(px[0], px[1], px[2]);
+                    let s = (s * (1.0 + saturation / 100.0)).clamp(0.0, 1.0);
+                    let l = if lightness >= 0.0 { l + (1.0 - l) * lightness / 100.0 } else { l * (1.0 + lightness / 100.0) };
+                    let [r, g, b] = hsl_to_rgb((h + hue).rem_euclid(360.0), s, l.clamp(0.0, 1.0));
+                    px[..3].copy_from_slice(&[r, g, b]);
+                }
+            }
+            Filter::BrightnessContrast { brightness, contrast } => {
+                let factor = (100.0 + contrast.clamp(-100.0, 100.0)) / 100.0;
+                let shift = brightness.clamp(-100.0, 100.0) * 1.28;
+                self.map_rgb(|c| ((c as f32 - 128.0) * factor + 128.0 + shift).round().clamp(0.0, 255.0) as u8);
+            }
+            Filter::AutoLevels => {
+                let mut low = [255u8; 3];
+                let mut high = [0u8; 3];
+                for px in self.rgba.chunks_exact(4).filter(|px| px[3] > 0) {
+                    for c in 0..3 {
+                        low[c] = low[c].min(px[c]);
+                        high[c] = high[c].max(px[c]);
+                    }
+                }
+                for px in self.rgba.chunks_exact_mut(4) {
+                    for c in 0..3 {
+                        let range = high[c].saturating_sub(low[c]).max(1) as f32;
+                        px[c] = ((px[c].saturating_sub(low[c])) as f32 * 255.0 / range).round().min(255.0) as u8;
+                    }
+                }
+            }
+            Filter::FindEdges => {
+                let source = self.clone();
+                let (w, h) = (self.width as i64, self.height as i64);
+                let get = |x: i64, y: i64, c: usize| source.rgba[source.index(x.clamp(0, w - 1) as u32, y.clamp(0, h - 1) as u32) + c] as f32;
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = self.index(x as u32, y as u32);
+                        for c in 0..3 {
+                            let gx = get(x + 1, y, c) - get(x - 1, y, c);
+                            let gy = get(x, y + 1, c) - get(x, y - 1, c);
+                            self.rgba[i + c] = (255.0 - (gx * gx + gy * gy).sqrt()).clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            Filter::ConvertToAlpha => {
+                for px in self.rgba.chunks_exact_mut(4) {
+                    let luma = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+                    px[3] = ((255.0 - luma) * px[3] as f32 / 255.0).round() as u8;
+                    px[..3].fill(0);
+                }
+            }
+        }
+    }
+
+    fn motion_blur(&mut self, angle: f32, distance: f32) {
+        let steps = distance.round().max(1.0) as i64;
+        let (dy, dx) = angle.to_radians().sin_cos();
+        let source = self.clone();
+        let (w, h) = (self.width as i64, self.height as i64);
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0.0f32; 4];
+                let mut count = 0.0;
+                for s in -steps / 2..=steps / 2 {
+                    let (sx, sy) = ((x as f32 + dx * s as f32).round() as i64, (y as f32 - dy * s as f32).round() as i64);
+                    if sx < 0 || sy < 0 || sx >= w || sy >= h {
+                        continue;
+                    }
+                    let i = source.index(sx as u32, sy as u32);
+                    let a = source.rgba[i + 3] as f32;
+                    for c in 0..3 {
+                        acc[c] += source.rgba[i + c] as f32 * a;
+                    }
+                    acc[3] += a;
+                    count += 1.0;
+                }
+                let i = self.index(x as u32, y as u32);
+                if acc[3] > 0.0 {
+                    for c in 0..3 {
+                        self.rgba[i + c] = (acc[c] / acc[3]).round() as u8;
+                    }
+                }
+                self.rgba[i + 3] = if count > 0.0 { (acc[3] / count).round() as u8 } else { 0 };
+            }
         }
     }
 
@@ -494,6 +783,63 @@ impl Bitmap {
             }
         }
     }
+}
+
+fn blur_plane_once(values: &mut [f32], width: usize, height: usize, r: usize) {
+    if r == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let mut scratch = vec![0.0f32; values.len()];
+    box_pass(values, &mut scratch, width, height, r, true);
+    box_pass(&scratch, values, width, height, r, false);
+}
+
+/// Source-over for straight-alpha pixels.
+fn over(dst: &mut [u8], src: &[u8; 4]) {
+    let sa = src[3] as f32 / 255.0;
+    if sa <= 0.0 {
+        return;
+    }
+    let da = dst[3] as f32 / 255.0;
+    let oa = sa + da * (1.0 - sa);
+    for c in 0..3 {
+        dst[c] = ((src[c] as f32 * sa + dst[c] as f32 * da * (1.0 - sa)) / oa).round().clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (oa * 255.0).round() as u8;
+}
+
+pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    if max == min {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h * 60.0, s, l)
+}
+
+pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [((r + m) * 255.0).round() as u8, ((g + m) * 255.0).round() as u8, ((b + m) * 255.0).round() as u8]
 }
 
 fn mix(dst: &mut [u8], src: &[u8; 4], amount: f32) {
